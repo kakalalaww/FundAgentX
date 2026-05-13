@@ -1,0 +1,45 @@
+---
+name: fund-ledger-maintenance
+description: Workspace-local workflow for creating, normalizing, validating, and repairing the fund holdings ledger used by this repo.
+---
+
+# Fund Ledger Maintenance
+
+Use this local skill whenever holdings come from screenshots, exports, or manual notes and must be normalized into a stable ledger before further analysis.
+
+## Trigger
+
+- New screenshot set or manual holding update
+- CSV import with missing fields
+- Need to distinguish confirmed holdings from pending orders
+
+## Workflow
+
+1. Before trusting an existing holdings CSV as the latest truth, scan `holdings_screenshots/` by date.
+   - If a newer screenshot folder exists than the newest ledger snapshot, treat the screenshots as the fresher source.
+   - Prefer per-fund asset-detail pages over overview screenshots whenever both exist.
+2. Start from `data/holdings.template.csv` when no ledger exists.
+3. Reconstruct or normalize fields in this order:
+   - `fund_code`
+   - `shares` or `cost_nav`
+   - `cost_amount`
+   - `fund_name`
+   - `note`
+4. When both overview screenshots and per-fund asset-detail screenshots exist:
+   - treat the asset-detail page as the source of truth for `shares`, `cost_nav`, `held amount`, and `pending amount`
+   - use the overview page only as a portfolio-level cross-check for total assets and fund presence
+5. If screenshots mix held and pending capital, split them explicitly.
+6. Validate with:
+   - `python -m fund_agent validate-ledger --ledger <path>`
+7. Route to:
+   - `fund-portfolio-diagnosis`
+   - `fund-rebalance-planner`
+   - `fund-daily-briefing`
+8. If the user provides same-day OTC fund order amounts before confirmation:
+   - keep the confirmed ledger unchanged
+   - record the new orders in a separate pending-orders file
+   - when useful, create a clearly labeled post-confirm estimated ledger using the latest available estimated NAV as a temporary share proxy
+
+## References
+
+- `references/ledger-schema.md`

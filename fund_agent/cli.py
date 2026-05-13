@@ -1,0 +1,527 @@
+from __future__ import annotations
+
+import argparse
+import json
+from datetime import date
+from pathlib import Path
+
+import requests
+
+from .board_watch import EastmoneyBoardClient, format_board_snapshot
+from .briefing import render_daily_briefing
+from .datasource import EastmoneyClient
+from .doctor import format_doctor_text, run_doctor
+from .ledger import load_ledger
+from .ledger_db import (
+    export_db_to_csv,
+    get_db_stats,
+    import_csv_to_db,
+    import_targets_to_db,
+    import_transactions_to_db,
+    init_ledger_db,
+    load_positions_from_db,
+)
+from .market_state import write_market_state
+from .models import MarketState
+from .ocr_import import import_ocr_draft_csv, write_ocr_normalized_ledger
+from .planning import build_rebalance_plan
+from .portfolio_workflow import (
+    build_advisor_report,
+    build_portfolio_report,
+    build_portfolio_state_from_inputs,
+    load_portfolio_positions,
+)
+from .reporting import write_advisor_report, write_briefing_report, write_markdown_report, write_rebalance_report
+from .session_run import run_session
+from .targets import (
+    generate_target_profiles_from_ledger,
+    load_target_profiles,
+    validate_target_profiles,
+    write_target_profiles,
+)
+from .transactions import write_transactions_template
+from .tushare_private import check_tushare_connection
+from .xalpha_bridge import detect_xalpha
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Local-first fund analysis agent")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    diagnose = subparsers.add_parser("diagnose", help="analyze a portfolio ledger")
+    _add_portfolio_source_args(diagnose)
+    _add_analysis_mode_arg(diagnose)
+    diagnose.add_argument("--output-dir", default="reports", help="report output directory")
+
+    doctor = subparsers.add_parser("doctor", help="check runtime, skills, and optional integrations")
+    doctor.add_argument("--live", action="store_true", help="perform live network checks")
+    doctor.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
+
+    validate = subparsers.add_parser("validate-ledger", help="validate a holdings ledger")
+    validate.add_argument("--ledger", required=True, help="path to holdings csv")
+
+    rebalance = subparsers.add_parser("rebalance", help="plan target-weight rebalance actions")
+    _add_portfolio_source_args(rebalance)
+    _add_analysis_mode_arg(rebalance)
+    rebalance.add_argument("--targets", help="path to target profiles csv")
+    rebalance.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    rebalance.add_argument("--new-cash", type=float, default=0.0, help="new cash to deploy")
+    rebalance.add_argument("--allow-sell", action="store_true", help="allow sell recommendations")
+    rebalance.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
+    rebalance.add_argument("--output-dir", default="reports", help="report output directory")
+
+    briefing = subparsers.add_parser("briefing", help="generate a daily portfolio briefing")
+    _add_portfolio_source_args(briefing)
+    _add_analysis_mode_arg(briefing)
+    briefing.add_argument("--transactions", help="path to transaction csv")
+    briefing.add_argument("--targets", help="path to target profiles csv")
+    briefing.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    briefing.add_argument("--output-dir", default="reports", help="report output directory")
+
+    advisor = subparsers.add_parser("advisor", help="generate a unified portfolio + pending-order advisor report")
+    _add_portfolio_source_args(advisor)
+    _add_analysis_mode_arg(advisor)
+    advisor.add_argument("--pending-orders", help="path to pending orders csv")
+    advisor.add_argument("--transactions", help="path to transaction csv")
+    advisor.add_argument("--targets", help="path to target profiles csv")
+    advisor.add_argument("--market-state", help="path to market-state json")
+    advisor.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    advisor.add_argument("--allow-sell", action="store_true", help="allow sell recommendations in expected-state planning")
+    advisor.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
+    advisor.add_argument("--output-dir", default="reports", help="report output directory")
+
+    fund = subparsers.add_parser("fund", help="inspect a single fund snapshot")
+    fund.add_argument("--code", required=True, help="6-digit fund code")
+
+    theme_board = subparsers.add_parser("theme-board", help="inspect an Eastmoney industry/theme board snapshot")
+    theme_board.add_argument("--board", required=True, help="board code like BK0457 or exact Eastmoney board name")
+    theme_board.add_argument("--fund-code", help="optional fund code to map board moves back to a held fund")
+    theme_board.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
+
+    tushare_check = subparsers.add_parser("tushare-check", help="verify the private Tushare endpoint wiring")
+    tushare_check.add_argument("--ts-code", default="000001.SZ", help="security code for pro_bar test")
+    tushare_check.add_argument("--index-limit", type=int, default=5, help="row count for index_basic sample")
+    tushare_check.add_argument("--bar-limit", type=int, default=3, help="row count for pro_bar sample")
+    tushare_check.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
+
+    ledger_db = subparsers.add_parser("ledger-db", help="manage sqlite ledger workflow")
+    ledger_db_sub = ledger_db.add_subparsers(dest="db_command", required=True)
+    db_init = ledger_db_sub.add_parser("init", help="initialize sqlite ledger db")
+    db_init.add_argument("--db", required=True, help="path to sqlite db file")
+    db_import = ledger_db_sub.add_parser("import-csv", help="import ledger csv into sqlite db")
+    db_import.add_argument("--db", required=True, help="path to sqlite db file")
+    db_import.add_argument("--ledger", required=True, help="path to holdings csv")
+    db_import.add_argument("--append", action="store_true", help="append records instead of replace")
+    db_import_tx = ledger_db_sub.add_parser("import-transactions", help="import transactions csv into sqlite db")
+    db_import_tx.add_argument("--db", required=True, help="path to sqlite db file")
+    db_import_tx.add_argument("--input", required=True, help="path to transactions csv")
+    db_import_tx.add_argument("--append", action="store_true", help="append records instead of replace")
+    db_import_targets = ledger_db_sub.add_parser("import-targets", help="import target profiles csv into sqlite db")
+    db_import_targets.add_argument("--db", required=True, help="path to sqlite db file")
+    db_import_targets.add_argument("--input", required=True, help="path to target profiles csv")
+    db_import_targets.add_argument("--append", action="store_true", help="append records instead of replace")
+    db_export = ledger_db_sub.add_parser("export-csv", help="export sqlite ledger to csv")
+    db_export.add_argument("--db", required=True, help="path to sqlite db file")
+    db_export.add_argument("--ledger", required=True, help="target csv path")
+    db_stats = ledger_db_sub.add_parser("stats", help="show sqlite ledger stats")
+    db_stats.add_argument("--db", required=True, help="path to sqlite db file")
+    db_diagnose = ledger_db_sub.add_parser("diagnose", help="analyze positions from sqlite db")
+    db_diagnose.add_argument("--db", required=True, help="path to sqlite db file")
+    _add_analysis_mode_arg(db_diagnose)
+    db_diagnose.add_argument("--output-dir", default="reports", help="report output directory")
+
+    transactions = subparsers.add_parser("transactions", help="manage transaction ledger workflow")
+    tx_sub = transactions.add_subparsers(dest="tx_command", required=True)
+    tx_template = tx_sub.add_parser("template", help="write transaction template csv")
+    tx_template.add_argument("--output", required=True, help="target csv path")
+    tx_import = tx_sub.add_parser("import", help="import transactions into sqlite db")
+    tx_import.add_argument("--db", required=True, help="path to sqlite db file")
+    tx_import.add_argument("--input", required=True, help="path to transactions csv")
+    tx_import.add_argument("--append", action="store_true", help="append records instead of replace")
+
+    targets = subparsers.add_parser("targets", help="manage target profile workflow")
+    targets_sub = targets.add_subparsers(dest="targets_command", required=True)
+    targets_init = targets_sub.add_parser("init", help="generate target profiles from current holdings")
+    targets_init.add_argument("--ledger", required=True, help="path to holdings csv")
+    targets_init.add_argument("--style", choices=("aggressive", "balanced"), default="aggressive")
+    targets_init.add_argument("--output", required=True, help="target csv path")
+    targets_validate = targets_sub.add_parser("validate", help="validate target profiles")
+    targets_validate.add_argument("--input", required=True, help="path to target profiles csv")
+    targets_validate.add_argument("--style", choices=("aggressive", "balanced"), default="aggressive")
+    targets_import = targets_sub.add_parser("import", help="import target profiles into sqlite db")
+    targets_import.add_argument("--db", required=True, help="path to sqlite db file")
+    targets_import.add_argument("--input", required=True, help="path to target profiles csv")
+    targets_import.add_argument("--append", action="store_true", help="append records instead of replace")
+
+    state = subparsers.add_parser("state", help="rebuild portfolio state from transactions and targets")
+    state_sub = state.add_subparsers(dest="state_command", required=True)
+    state_rebuild = state_sub.add_parser("rebuild", help="rebuild positions from state inputs")
+    _add_portfolio_source_args(state_rebuild)
+    state_rebuild.add_argument("--transactions", help="path to transaction csv")
+    state_rebuild.add_argument("--targets", help="path to target profiles csv")
+    state_rebuild.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    state_rebuild.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    market = subparsers.add_parser("market-state", help="manage market-state input")
+    market_sub = market.add_subparsers(dest="market_command", required=True)
+    market_write = market_sub.add_parser("write-sample", help="write a sample market-state json")
+    market_write.add_argument("--output", required=True, help="target json path")
+
+    session = subparsers.add_parser("session", help="run a shared-snapshot multi-report session")
+    session_sub = session.add_subparsers(dest="session_command", required=True)
+    session_run_parser = session_sub.add_parser("run", help="run a full reporting session")
+    _add_portfolio_source_args(session_run_parser)
+    _add_analysis_mode_arg(session_run_parser)
+    session_run_parser.add_argument("--pending-orders", help="path to pending orders csv")
+    session_run_parser.add_argument("--transactions", help="path to transaction csv")
+    session_run_parser.add_argument("--targets", help="path to target profiles csv")
+    session_run_parser.add_argument("--market-state", help="path to market-state json")
+    session_run_parser.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    session_run_parser.add_argument("--mode", choices=("midday", "close", "weekly"), default="close")
+    session_run_parser.add_argument("--allow-sell", action="store_true", help="allow sell recommendations")
+    session_run_parser.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
+    session_run_parser.add_argument("--output-dir", default="reports", help="report output directory")
+    session_run_parser.add_argument("--no-briefing", action="store_true", help="skip briefing output")
+    session_run_parser.add_argument("--no-advisor", action="store_true", help="skip advisor output")
+    session_run_parser.add_argument("--no-rebalance", action="store_true", help="skip rebalance output")
+
+    xalpha = subparsers.add_parser("xalpha-status", help="check optional xalpha integration status")
+    xalpha.add_argument("--json", action="store_true", help="print JSON status")
+
+    ocr = subparsers.add_parser("ocr-normalize", help="normalize OCR draft csv into standard ledger csv")
+    ocr.add_argument("--input", required=True, help="path to OCR draft csv")
+    ocr.add_argument("--output", required=True, help="path to normalized ledger csv")
+
+    return parser
+
+
+def _add_portfolio_source_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--ledger", help="path to holdings csv")
+    parser.add_argument("--db", help="path to sqlite db file")
+
+
+def _add_analysis_mode_arg(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--fast", action="store_true", help="skip slower lower-value analysis such as top-holdings overlap")
+
+
+def _resolve_positions_and_source(args: argparse.Namespace) -> tuple[list, str]:
+    return load_portfolio_positions(ledger_path=getattr(args, "ledger", None), db_path=getattr(args, "db", None))
+
+
+def run(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return _run_command(args, parser)
+    except FileNotFoundError as exc:
+        print(f"error: {exc}")
+        return 2
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 2
+    except requests.RequestException as exc:
+        print(f"network_error: {exc}")
+        return 3
+
+
+def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    analysis_mode = "fast" if getattr(args, "fast", False) else "full"
+
+    if args.command == "diagnose":
+        positions, source_path = _resolve_positions_and_source(args)
+        client = EastmoneyClient()
+        snapshots = client.fetch_snapshots([item.fund_code for item in positions], fast=analysis_mode == "fast")
+        report = build_portfolio_report(positions=positions, portfolio_source_path=source_path, snapshots=snapshots)
+        report_path = write_markdown_report(report, args.output_dir)
+        print(f"report: {report_path}")
+        print(f"analysis_mode: {analysis_mode}")
+        print(f"total_cost: {report.total_cost:.2f}")
+        print(f"total_value: {report.total_value:.2f}")
+        print(f"total_pnl_pct: {report.total_pnl_pct:.2%}")
+        return 0
+
+    if args.command == "doctor":
+        result = run_doctor(live=args.live)
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else format_doctor_text(result))
+        return 0
+
+    if args.command == "validate-ledger":
+        positions = load_ledger(args.ledger)
+        print(f"ledger: {Path(args.ledger).resolve()}")
+        print(f"positions: {len(positions)}")
+        print(f"total_cost: {sum(item.cost_amount for item in positions):.2f}")
+        print(f"total_shares: {sum(item.shares for item in positions):.2f}")
+        return 0
+
+    if args.command == "rebalance":
+        state, _, _, _ = build_portfolio_state_from_inputs(
+            ledger_path=args.ledger,
+            db_path=args.db,
+            targets_path=args.targets,
+            target_style=args.target_style,
+        )
+        client = EastmoneyClient()
+        snapshots = client.fetch_snapshots([item.fund_code for item in state.positions], fast=analysis_mode == "fast")
+        report = build_portfolio_report(positions=state.positions, portfolio_source_path=state.source_path, snapshots=snapshots)
+        plan = build_rebalance_plan(report, new_cash=args.new_cash, allow_sell=args.allow_sell, min_trade=args.min_trade)
+        report_path = write_rebalance_report(plan, args.output_dir)
+        print(f"report: {report_path}")
+        print(f"analysis_mode: {analysis_mode}")
+        for line in plan.summary:
+            print(f"- {line}")
+        return 0
+
+    if args.command == "briefing":
+        state, _, _, _ = build_portfolio_state_from_inputs(
+            ledger_path=args.ledger,
+            db_path=args.db,
+            transactions_path=args.transactions,
+            targets_path=args.targets,
+            target_style=args.target_style,
+        )
+        client = EastmoneyClient()
+        snapshots = client.fetch_snapshots([item.fund_code for item in state.positions], fast=analysis_mode == "fast")
+        markdown = render_daily_briefing(state.positions, snapshots, source_name="东方财富 fundgz / pingzhongdata / fundf10")
+        report_path = write_briefing_report(markdown, args.output_dir)
+        print(f"report: {report_path}")
+        print(f"analysis_mode: {analysis_mode}")
+        print(f"funds: {len(snapshots)}")
+        return 0
+
+    if args.command == "advisor":
+        report = build_advisor_report(
+            ledger_path=args.ledger,
+            db_path=args.db,
+            pending_orders_path=args.pending_orders,
+            transactions_path=args.transactions,
+            targets_path=args.targets,
+            market_state_path=args.market_state,
+            target_style=args.target_style,
+            min_trade=args.min_trade,
+            allow_sell=args.allow_sell,
+            analysis_mode=analysis_mode,
+        )
+        report_path = write_advisor_report(report, args.output_dir)
+        print(f"report: {report_path}")
+        print(f"analysis_mode: {analysis_mode}")
+        print(f"confirmed_total_value: {report.confirmed_report.total_value:.2f}")
+        print(f"expected_total_value: {report.expected_report.total_value:.2f}")
+        print(f"pending_buy_total: {report.pending_buy_total:.2f}")
+        print(f"blocked_action_count: {report.diagnostics.get('blocked_action_count', 0)}")
+        print(f"actionable_buy_count: {report.diagnostics.get('actionable_buy_count', 0)}")
+        print(f"actionable_sell_count: {report.diagnostics.get('actionable_sell_count', 0)}")
+        if report.execution_warnings:
+            print("execution_warnings:")
+            for item in report.execution_warnings:
+                print(f"- {item}")
+        if report.warnings:
+            print("warnings:")
+            for item in report.warnings:
+                print(f"- {item}")
+        return 0
+
+    if args.command == "fund":
+        snapshot = EastmoneyClient().fetch_snapshot(args.code)
+        print(json.dumps(
+            {
+                "code": snapshot.code,
+                "name": snapshot.name,
+                "fund_type": snapshot.fund_type,
+                "latest_nav_date": snapshot.latest_nav_date.isoformat(),
+                "latest_nav": snapshot.latest_nav,
+                "estimated_nav": snapshot.estimated_nav,
+                "estimated_change_pct": snapshot.estimated_change_pct,
+                "estimated_time": snapshot.estimated_time.isoformat(sep=" ") if snapshot.estimated_time else None,
+                "managers": list(snapshot.managers),
+                "current_scale_billion": snapshot.current_scale_billion,
+                "period_returns": snapshot.period_returns,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ))
+        return 0
+
+    if args.command == "theme-board":
+        snapshot = EastmoneyBoardClient().build_snapshot(args.board, fund_code=args.fund_code)
+        print(json.dumps(snapshot, ensure_ascii=False, indent=2) if args.json else format_board_snapshot(snapshot))
+        return 0
+
+    if args.command == "tushare-check":
+        result = check_tushare_connection(ts_code=args.ts_code, index_limit=args.index_limit, bar_limit=args.bar_limit)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print(f"http_url: {result['http_url']}")
+            print(f"ok: {result['ok']}")
+            print(f"index_basic_rows: {result['index_basic_rows']}")
+            print(f"daily_rows: {result['daily_rows']}")
+            print(f"pro_bar_ts_code: {result['pro_bar_ts_code']}")
+            print(f"pro_bar_rows: {result['pro_bar_rows']}")
+        return 0 if result["ok"] else 3
+
+    if args.command == "ledger-db":
+        if args.db_command == "init":
+            init_ledger_db(args.db)
+            print(f"initialized: {Path(args.db).resolve()}")
+            return 0
+        if args.db_command == "import-csv":
+            print(f"imported: {import_csv_to_db(args.ledger, args.db, replace=not args.append)}")
+            return 0
+        if args.db_command == "import-transactions":
+            print(f"imported_transactions: {import_transactions_to_db(args.input, args.db, replace=not args.append)}")
+            return 0
+        if args.db_command == "import-targets":
+            print(f"imported_targets: {import_targets_to_db(args.input, args.db, replace=not args.append)}")
+            return 0
+        if args.db_command == "export-csv":
+            print(f"exported: {export_db_to_csv(args.db, args.ledger)}")
+            return 0
+        if args.db_command == "stats":
+            print(json.dumps(get_db_stats(args.db), ensure_ascii=False, indent=2))
+            return 0
+        if args.db_command == "diagnose":
+            positions = load_positions_from_db(args.db)
+            if not positions:
+                raise ValueError("sqlite ledger is empty")
+            client = EastmoneyClient()
+            snapshots = client.fetch_snapshots([item.fund_code for item in positions], fast=analysis_mode == "fast")
+            report = build_portfolio_report(
+                positions=positions,
+                portfolio_source_path=str(Path(args.db).resolve()),
+                snapshots=snapshots,
+            )
+            report_path = write_markdown_report(report, args.output_dir)
+            print(f"report: {report_path}")
+            print(f"analysis_mode: {analysis_mode}")
+            print(f"total_cost: {report.total_cost:.2f}")
+            print(f"total_value: {report.total_value:.2f}")
+            print(f"total_pnl_pct: {report.total_pnl_pct:.2%}")
+            return 0
+
+    if args.command == "transactions":
+        if args.tx_command == "template":
+            print(f"output: {write_transactions_template(args.output).resolve()}")
+            return 0
+        if args.tx_command == "import":
+            print(f"imported_transactions: {import_transactions_to_db(args.input, args.db, replace=not args.append)}")
+            return 0
+
+    if args.command == "targets":
+        if args.targets_command == "init":
+            profiles = generate_target_profiles_from_ledger(args.ledger, style=args.style)
+            path = write_target_profiles(args.output, profiles)
+            print(f"output: {path.resolve()}")
+            print(f"profiles: {len(profiles)}")
+            return 0
+        if args.targets_command == "validate":
+            profiles = load_target_profiles(args.input)
+            warnings = validate_target_profiles(profiles, style=args.style)
+            if warnings:
+                print("warnings:")
+                for item in warnings:
+                    print(f"- {item}")
+                return 2
+            print("ok: target profiles validated")
+            return 0
+        if args.targets_command == "import":
+            print(f"imported_targets: {import_targets_to_db(args.input, args.db, replace=not args.append)}")
+            return 0
+
+    if args.command == "state":
+        if args.state_command == "rebuild":
+            state, pending_path, tx_source, target_source = build_portfolio_state_from_inputs(
+                ledger_path=args.ledger,
+                db_path=args.db,
+                transactions_path=args.transactions,
+                targets_path=args.targets,
+                target_style=args.target_style,
+            )
+            payload = {
+                "source_path": state.source_path,
+                "pending_orders": len(state.pending_orders),
+                "transactions": len(state.transactions),
+                "targets": len(state.target_profiles),
+                "positions": [
+                    {
+                        "fund_code": item.fund_code,
+                        "fund_name": item.fund_name,
+                        "shares": item.shares,
+                        "cost_amount": item.cost_amount,
+                        "target_weight": item.target_weight,
+                        "manual_category": item.manual_category,
+                    }
+                    for item in state.positions
+                ],
+                "pending_orders_path": pending_path,
+                "transactions_source": tx_source,
+                "targets_source": target_source,
+                "warnings": state.warnings,
+            }
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"positions: {len(state.positions)}")
+                print(f"warnings: {len(state.warnings)}")
+            return 0
+
+    if args.command == "market-state":
+        if args.market_command == "write-sample":
+            path = write_market_state(
+                args.output,
+                MarketState(
+                    as_of=date.today(),
+                    market_phase="risk_on",
+                    rotation_mode="trend_continuation",
+                    risk_bias="aggressive",
+                    primary_theme="科技成长",
+                    secondary_themes=("纳指", "电力设备"),
+                    policy_support_score=0.7,
+                    theme_strength_map={"科技成长": 0.8, "纳指": 0.5, "黄金": -0.1},
+                    note="sample_market_state",
+                ),
+            )
+            print(f"output: {path.resolve()}")
+            return 0
+
+    if args.command == "session":
+        if args.session_command == "run":
+            artifacts = run_session(
+                output_dir=args.output_dir,
+                ledger_path=args.ledger,
+                db_path=args.db,
+                pending_orders_path=args.pending_orders,
+                transactions_path=args.transactions,
+                targets_path=args.targets,
+                market_state_path=args.market_state,
+                target_style=args.target_style,
+                mode=args.mode,
+                with_briefing=not args.no_briefing,
+                with_advisor=not args.no_advisor,
+                with_rebalance=not args.no_rebalance,
+                allow_sell=args.allow_sell,
+                min_trade=args.min_trade,
+                analysis_mode=analysis_mode,
+            )
+            print(json.dumps(artifacts.__dict__, ensure_ascii=False, indent=2))
+            return 0
+
+    if args.command == "xalpha-status":
+        status = detect_xalpha()
+        payload = {"available": status.available, "version": status.version, "message": status.message}
+        if args.json:
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(f"available: {status.available}")
+            print(f"version: {status.version or 'n/a'}")
+            print(f"message: {status.message}")
+        return 0
+
+    if args.command == "ocr-normalize":
+        rows = import_ocr_draft_csv(args.input)
+        count = write_ocr_normalized_ledger(rows, args.output)
+        print(f"normalized_rows: {count}")
+        print(f"output: {Path(args.output).resolve()}")
+        return 0
+
+    parser.error("unknown command")
+    return 2

@@ -1,0 +1,5 @@
+# Optional integrations are split by environment profile because
+# `xalpha` and `akshare` require incompatible pandas major versions.
+# Use:
+# - requirements-xalpha.txt
+# - requirements-akshare.txt

@@ -1,0 +1,95 @@
+{
+  "workspace_root": ".",
+  "report_dir": "reports",
+  "data_dir": "data",
+  "cache_dir": ".cache",
+  "venv_profiles": {
+    "base": ".venv",
+    "xalpha": ".venv-xalpha",
+    "akshare": ".venv-akshare"
+  },
+  "risk_thresholds": {
+    "single_fund_weight_warn": 0.40,
+    "top3_weight_warn": 0.85,
+    "single_category_warn": 0.85,
+    "single_stock_overlap_warn": 0.12
+  },
+  "data_sources": {
+    "max_workers": 6,
+    "detail_cache_ttl_seconds": 1800,
+    "top_holdings_cache_ttl_seconds": 21600,
+    "default_public_stack": [
+      "eastmoney_fundgz",
+      "eastmoney_pingzhongdata",
+      "eastmoney_fundf10"
+    ],
+    "optional_public_enhancers": {
+      "xalpha": "separate-venv",
+      "akshare": "separate-venv"
+    },
+    "optional_premium_connectors": [
+      "ifind",
+      "xtick",
+      "tushare"
+    ],
+    "disabled_by_default": [
+      "alipay_private_sync",
+      "broker_cookie_automation"
+    ]
+  },
+  "skills": {
+    "required": [
+      "fund-core-knowledge",
+      "fund-portfolio-diagnosis",
+      "fund-rebalance-planner",
+      "fund-daily-briefing",
+      "fund-ledger-maintenance",
+      "fund-tactical-allocation"
+    ],
+    "root": "skills"
+  },
+  "integrations": {
+    "absorbed_projects": {
+      "xalpha": "transaction records, holdings penetration, future backtest layer",
+      "real-time-fund": "fund watch UX, realtime estimate patterns, watchlist workflow",
+      "FundVal-Live": "dashboard and briefing ideas, data-source layering, notification ideas",
+      "agent-fund-analysis-skill": "single-fund snapshot and report shape",
+      "china-fund-analysis": "portfolio classification heuristics",
+      "investool": "rule-based planning and screening concepts",
+      "fund-strategy": "allocation and staged deployment concepts"
+    }
+  },
+  "user_profile": {
+    "investor_style": "aggressive",
+    "risk_tolerance": "high",
+    "analysis_stance": "maintain_aggressive_exposure_while_improving_structure",
+    "strategy_preferences": {
+      "allow_theme_concentration": true,
+      "prefer_policy_and_industry_thesis": true,
+      "accept_partial_profit_taking": true,
+      "prefer_rotation_of_new_cash": true,
+      "do_not_default_to_conservative_diversification": true,
+      "separate_thesis_validity_from_position_discipline": true,
+      "separate_confirmed_and_pending_positions": true,
+      "prefer_aggressive_and_balanced_dual_plans": true
+    },
+    "response_preferences": {
+      "fund_reference_format": "code_and_name",
+      "fund_reference_example": "007300 华宝中证半导体ETF联接A",
+      "avoid_code_only_or_name_only": true
+    }
+  },
+  "environment": {
+    "optional_env_vars": [
+      "IFIND_USERNAME",
+      "IFIND_PASSWORD",
+      "IFIND_REFRESH_TOKEN",
+      "XTICK_TOKEN",
+      "TUSHARE_TOKEN",
+      "TUSHARE_HTTP_URL",
+      "SUPABASE_URL",
+      "SUPABASE_ANON_KEY",
+      "OPENAI_API_KEY"
+    ]
+  }
+}

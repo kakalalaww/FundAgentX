@@ -1,0 +1,365 @@
+from __future__ import annotations
+
+import csv
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+
+from .ledger import load_ledger
+from .models import LedgerPosition, TargetProfile, TransactionRecord
+from .targets import load_target_profiles
+from .transactions import load_transactions
+
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS ledger_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fund_code TEXT NOT NULL,
+    shares REAL NOT NULL,
+    cost_amount REAL NOT NULL,
+    platform TEXT NOT NULL DEFAULT 'alipay',
+    fund_name TEXT NOT NULL DEFAULT '',
+    buy_date TEXT,
+    target_weight REAL,
+    manual_category TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ledger_positions_code ON ledger_positions(fund_code);
+
+CREATE TABLE IF NOT EXISTS transaction_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fund_code TEXT NOT NULL,
+    platform TEXT NOT NULL DEFAULT 'alipay',
+    trade_type TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    confirm_date TEXT,
+    amount REAL NOT NULL,
+    shares REAL,
+    nav REAL,
+    fee REAL NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'confirmed',
+    source TEXT NOT NULL DEFAULT 'manual',
+    fund_name TEXT NOT NULL DEFAULT '',
+    theme TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_transaction_records_code ON transaction_records(fund_code);
+CREATE INDEX IF NOT EXISTS idx_transaction_records_trade_date ON transaction_records(trade_date);
+
+CREATE TABLE IF NOT EXISTS target_profiles (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fund_code TEXT NOT NULL,
+    fund_name TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    theme TEXT NOT NULL DEFAULT '',
+    aggressive_weight REAL,
+    balanced_weight REAL,
+    max_weight REAL,
+    min_weight REAL NOT NULL DEFAULT 0,
+    cooldown_days INTEGER NOT NULL DEFAULT 2,
+    allow_incremental_buy INTEGER NOT NULL DEFAULT 1,
+    allow_trim INTEGER NOT NULL DEFAULT 1,
+    note TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_target_profiles_code ON target_profiles(fund_code);
+"""
+
+
+def _connect(db_path: str | Path) -> sqlite3.Connection:
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def _finalize(conn: sqlite3.Connection) -> None:
+    conn.commit()
+    conn.close()
+
+
+def init_ledger_db(db_path: str | Path) -> None:
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+    finally:
+        _finalize(conn)
+
+
+def import_csv_to_db(csv_path: str | Path, db_path: str | Path, *, replace: bool = True) -> int:
+    positions = load_ledger(csv_path)
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        if replace:
+            conn.execute("DELETE FROM ledger_positions")
+        conn.executemany(
+            """
+            INSERT INTO ledger_positions (
+                fund_code, shares, cost_amount, platform, fund_name, buy_date,
+                target_weight, manual_category, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    p.fund_code,
+                    p.shares,
+                    p.cost_amount,
+                    p.platform,
+                    p.fund_name,
+                    p.buy_date.isoformat() if p.buy_date else None,
+                    p.target_weight,
+                    p.manual_category,
+                    p.note,
+                    now,
+                    now,
+                )
+                for p in positions
+            ],
+        )
+    finally:
+        _finalize(conn)
+    return len(positions)
+
+
+def import_transactions_to_db(csv_path: str | Path, db_path: str | Path, *, replace: bool = True) -> int:
+    records = load_transactions(csv_path)
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        if replace:
+            conn.execute("DELETE FROM transaction_records")
+        conn.executemany(
+            """
+            INSERT INTO transaction_records (
+                fund_code, platform, trade_type, trade_date, confirm_date, amount,
+                shares, nav, fee, status, source, fund_name, theme, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    item.fund_code,
+                    item.platform,
+                    item.trade_type,
+                    item.trade_date.isoformat(),
+                    item.confirm_date.isoformat() if item.confirm_date else None,
+                    item.amount,
+                    item.shares,
+                    item.nav,
+                    item.fee,
+                    item.status,
+                    item.source,
+                    item.fund_name,
+                    item.theme,
+                    item.note,
+                    now,
+                    now,
+                )
+                for item in records
+            ],
+        )
+    finally:
+        _finalize(conn)
+    return len(records)
+
+
+def import_targets_to_db(csv_path: str | Path, db_path: str | Path, *, replace: bool = True) -> int:
+    profiles = load_target_profiles(csv_path)
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        if replace:
+            conn.execute("DELETE FROM target_profiles")
+        conn.executemany(
+            """
+            INSERT INTO target_profiles (
+                fund_code, fund_name, category, theme, aggressive_weight, balanced_weight,
+                max_weight, min_weight, cooldown_days, allow_incremental_buy, allow_trim, note, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    item.fund_code,
+                    item.fund_name,
+                    item.category,
+                    item.theme,
+                    item.aggressive_weight,
+                    item.balanced_weight,
+                    item.max_weight,
+                    item.min_weight,
+                    item.cooldown_days,
+                    1 if item.allow_incremental_buy else 0,
+                    1 if item.allow_trim else 0,
+                    item.note,
+                    now,
+                    now,
+                )
+                for item in profiles
+            ],
+        )
+    finally:
+        _finalize(conn)
+    return len(profiles)
+
+
+def load_positions_from_db(db_path: str | Path) -> list[LedgerPosition]:
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        rows = conn.execute(
+            """
+            SELECT fund_code, shares, cost_amount, platform, fund_name, buy_date,
+                   target_weight, manual_category, note
+            FROM ledger_positions
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    positions: list[LedgerPosition] = []
+    for row in rows:
+        positions.append(
+            LedgerPosition(
+                fund_code=row["fund_code"],
+                shares=float(row["shares"]),
+                cost_amount=float(row["cost_amount"]),
+                platform=row["platform"] or "alipay",
+                fund_name=row["fund_name"] or "",
+                buy_date=date.fromisoformat(row["buy_date"]) if row["buy_date"] else None,
+                target_weight=float(row["target_weight"]) if row["target_weight"] is not None else None,
+                manual_category=row["manual_category"] or "",
+                note=row["note"] or "",
+            )
+        )
+    return positions
+
+
+def load_transactions_from_db(db_path: str | Path) -> list[TransactionRecord]:
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        rows = conn.execute(
+            """
+            SELECT fund_code, platform, trade_type, trade_date, confirm_date, amount,
+                   shares, nav, fee, status, source, fund_name, theme, note
+            FROM transaction_records
+            ORDER BY trade_date ASC, id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    records: list[TransactionRecord] = []
+    for row in rows:
+        records.append(
+            TransactionRecord(
+                fund_code=row["fund_code"],
+                platform=row["platform"] or "alipay",
+                trade_type=row["trade_type"],
+                trade_date=date.fromisoformat(row["trade_date"]),
+                confirm_date=date.fromisoformat(row["confirm_date"]) if row["confirm_date"] else None,
+                amount=float(row["amount"]),
+                shares=float(row["shares"]) if row["shares"] is not None else None,
+                nav=float(row["nav"]) if row["nav"] is not None else None,
+                fee=float(row["fee"] or 0.0),
+                status=row["status"] or "confirmed",
+                source=row["source"] or "manual",
+                fund_name=row["fund_name"] or "",
+                theme=row["theme"] or "",
+                note=row["note"] or "",
+            )
+        )
+    return records
+
+
+def load_target_profiles_from_db(db_path: str | Path) -> list[TargetProfile]:
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        rows = conn.execute(
+            """
+            SELECT fund_code, fund_name, category, theme, aggressive_weight, balanced_weight,
+                   max_weight, min_weight, cooldown_days, allow_incremental_buy, allow_trim, note
+            FROM target_profiles
+            ORDER BY id ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    profiles: list[TargetProfile] = []
+    for row in rows:
+        profiles.append(
+            TargetProfile(
+                fund_code=row["fund_code"],
+                fund_name=row["fund_name"] or "",
+                category=row["category"] or "",
+                theme=row["theme"] or "",
+                aggressive_weight=float(row["aggressive_weight"]) if row["aggressive_weight"] is not None else None,
+                balanced_weight=float(row["balanced_weight"]) if row["balanced_weight"] is not None else None,
+                max_weight=float(row["max_weight"]) if row["max_weight"] is not None else None,
+                min_weight=float(row["min_weight"] or 0.0),
+                cooldown_days=int(row["cooldown_days"] or 2),
+                allow_incremental_buy=bool(row["allow_incremental_buy"]),
+                allow_trim=bool(row["allow_trim"]),
+                note=row["note"] or "",
+            )
+        )
+    return profiles
+
+
+def export_db_to_csv(db_path: str | Path, csv_path: str | Path) -> int:
+    positions = load_positions_from_db(db_path)
+    target = Path(csv_path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "fund_code",
+                "shares",
+                "cost_amount",
+                "platform",
+                "fund_name",
+                "buy_date",
+                "target_weight",
+                "manual_category",
+                "note",
+            ],
+        )
+        writer.writeheader()
+        for p in positions:
+            writer.writerow(
+                {
+                    "fund_code": p.fund_code,
+                    "shares": f"{p.shares:.6f}",
+                    "cost_amount": f"{p.cost_amount:.2f}",
+                    "platform": p.platform,
+                    "fund_name": p.fund_name,
+                    "buy_date": p.buy_date.isoformat() if p.buy_date else "",
+                    "target_weight": "" if p.target_weight is None else f"{p.target_weight:.6f}",
+                    "manual_category": p.manual_category,
+                    "note": p.note,
+                }
+            )
+    return len(positions)
+
+
+def get_db_stats(db_path: str | Path) -> dict[str, int]:
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        return {
+            "positions": int(conn.execute("SELECT COUNT(*) FROM ledger_positions").fetchone()[0]),
+            "transactions": int(conn.execute("SELECT COUNT(*) FROM transaction_records").fetchone()[0]),
+            "targets": int(conn.execute("SELECT COUNT(*) FROM target_profiles").fetchone()[0]),
+        }
+    finally:
+        conn.close()

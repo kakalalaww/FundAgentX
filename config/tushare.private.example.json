@@ -1,0 +1,4 @@
+{
+  "token": "replace-with-your-tushare-token",
+  "http_url": "http://your-private-tushare-proxy:8010/"
+}

@@ -1,0 +1,227 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import date, datetime
+
+
+@dataclass(frozen=True)
+class LedgerPosition:
+    fund_code: str
+    shares: float
+    cost_amount: float
+    platform: str = "alipay"
+    fund_name: str = ""
+    buy_date: date | None = None
+    target_weight: float | None = None
+    manual_category: str = ""
+    note: str = ""
+
+    @property
+    def cost_nav(self) -> float:
+        return self.cost_amount / self.shares
+
+
+@dataclass(frozen=True)
+class PendingOrder:
+    fund_code: str
+    platform: str
+    pending_buy_amount: float
+    order_date: date | None = None
+    fund_name: str = ""
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class TransactionRecord:
+    fund_code: str
+    platform: str
+    trade_type: str
+    trade_date: date
+    confirm_date: date | None
+    amount: float
+    shares: float | None = None
+    nav: float | None = None
+    fee: float = 0.0
+    status: str = "confirmed"
+    source: str = "manual"
+    fund_name: str = ""
+    theme: str = ""
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class TargetProfile:
+    fund_code: str
+    fund_name: str = ""
+    category: str = ""
+    theme: str = ""
+    aggressive_weight: float | None = None
+    balanced_weight: float | None = None
+    max_weight: float | None = None
+    min_weight: float = 0.0
+    cooldown_days: int = 2
+    allow_incremental_buy: bool = True
+    allow_trim: bool = True
+    note: str = ""
+
+    def resolve_weight(self, style: str) -> float | None:
+        if style == "balanced":
+            return self.balanced_weight if self.balanced_weight is not None else self.aggressive_weight
+        return self.aggressive_weight if self.aggressive_weight is not None else self.balanced_weight
+
+
+@dataclass(frozen=True)
+class MarketState:
+    as_of: date
+    market_phase: str = "neutral"
+    rotation_mode: str = "mixed"
+    risk_bias: str = "neutral"
+    primary_theme: str = ""
+    secondary_themes: tuple[str, ...] = ()
+    policy_support_score: float = 0.0
+    theme_strength_map: dict[str, float] = field(default_factory=dict)
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class FundHolding:
+    stock_code: str
+    stock_name: str
+    nav_weight_pct: float
+
+
+@dataclass(frozen=True)
+class FundSnapshot:
+    code: str
+    name: str
+    fund_type: str
+    latest_nav_date: date
+    latest_nav: float
+    estimated_nav: float | None
+    estimated_change_pct: float | None
+    estimated_time: datetime | None
+    managers: tuple[str, ...] = ()
+    current_scale_billion: float | None = None
+    buy_rate_pct: float | None = None
+    min_purchase: float | None = None
+    period_returns: dict[str, float | None] = field(default_factory=dict)
+    cumulative_nav_history: tuple[tuple[date, float], ...] = ()
+    top_holdings: tuple[FundHolding, ...] = ()
+
+    @property
+    def active_nav(self) -> float:
+        return self.estimated_nav if self.estimated_nav is not None else self.latest_nav
+
+
+@dataclass
+class PositionReport:
+    fund_code: str
+    fund_name: str
+    platform: str
+    fund_type: str
+    shares: float
+    cost_amount: float
+    cost_nav: float
+    current_nav: float
+    current_value: float
+    pnl_amount: float
+    pnl_pct: float
+    weight: float
+    latest_nav_date: date
+    estimated_time: datetime | None
+    managers: tuple[str, ...]
+    current_scale_billion: float | None
+    target_weight: float | None
+    period_returns: dict[str, float | None]
+    top_holdings: tuple[FundHolding, ...]
+    note: str
+    target_style: str = "aggressive"
+    category: str = ""
+    theme: str = ""
+
+
+@dataclass
+class PortfolioReport:
+    generated_at: datetime
+    ledger_path: str
+    total_cost: float
+    total_value: float
+    total_pnl_amount: float
+    total_pnl_pct: float
+    positions: list[PositionReport]
+    category_allocation: dict[str, float]
+    platform_allocation: dict[str, float]
+    manager_allocation: dict[str, float]
+    stock_overlap: list[tuple[str, float]]
+    risk_flags: list[str]
+    suggestions: list[str]
+
+
+@dataclass
+class AdvisorReport:
+    generated_at: datetime
+    portfolio_source_path: str
+    pending_orders_path: str | None
+    target_source_path: str | None
+    transactions_source_path: str | None
+    market_state_path: str | None
+    target_style: str
+    analysis_mode: str
+    pending_buy_total: float
+    confirmed_report: PortfolioReport
+    expected_report: PortfolioReport
+    pending_orders: list[PendingOrder]
+    target_profiles: list[TargetProfile]
+    market_state: MarketState | None
+    expected_rebalance_plan: RebalancePlan | None
+    execution_warnings: list[str]
+    warnings: list[str]
+    diagnostics: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class RebalanceAction:
+    fund_code: str
+    fund_name: str
+    current_weight: float
+    target_weight: float
+    current_value: float
+    target_value: float
+    gap_value: float
+    buy_amount: float
+    sell_amount: float
+    drift: float
+    note: str = ""
+    blocked: bool = False
+    blocked_reason: str = ""
+
+
+@dataclass
+class RebalancePlan:
+    generated_at: datetime
+    ledger_path: str
+    total_value: float
+    new_cash: float
+    allow_sell: bool
+    actions: list[RebalanceAction]
+    summary: list[str]
+
+
+@dataclass
+class PortfolioState:
+    source_path: str
+    positions: list[LedgerPosition]
+    pending_orders: list[PendingOrder]
+    transactions: list[TransactionRecord]
+    target_profiles: list[TargetProfile]
+    target_style: str
+    warnings: list[str]
+
+
+@dataclass
+class SessionArtifacts:
+    summary_path: str
+    advisor_report_path: str | None = None
+    portfolio_report_path: str | None = None
+    briefing_report_path: str | None = None
+    rebalance_report_path: str | None = None

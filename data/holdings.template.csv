@@ -1,0 +1,4 @@
+fund_code,platform,shares,cost_amount,cost_nav,buy_date,target_weight,manual_category,fund_name,note
+161725,alipay,500,350,,2025-11-01,0.30,权益指数,,白酒主题
+003095,alipay,200,380,,2025-12-10,0.35,混合,,医药主动
+110011,alipay,60,270,,2025-10-20,0.35,QDII,,海外配置
