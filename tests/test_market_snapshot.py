@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fund_agent.market_snapshot import BroadMarketClient
 from fund_agent.models import TacticalSignal, ThemeTacticalContext
@@ -129,6 +130,108 @@ class BroadMarketBreadthTest(unittest.TestCase):
 
         self.assertIsNotNone(snapshot.market_flow)
         self.assertIn("025832", snapshot.theme_contexts)
+
+    def test_fetch_snapshot_uses_cache_within_ttl(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"snapshot_cache_ttl_seconds": 30}})
+        fixed_now = datetime(2026, 5, 14, 14, 52, 0)
+
+        with (
+            patch("fund_agent.market_snapshot.datetime") as dt_mock,
+            patch.object(client, "fetch_index_quotes", return_value=({}, [])) as fetch_index_quotes,
+            patch.object(client, "fetch_market_breadth", return_value=None),
+            patch.object(client, "fetch_recent_total_amount_history", return_value={}),
+            patch("fund_agent.market_snapshot.has_tushare_credentials", return_value=False),
+        ):
+            dt_mock.now.return_value = fixed_now
+            first = client.fetch_snapshot()
+            dt_mock.now.return_value = fixed_now + timedelta(seconds=5)
+            second = client.fetch_snapshot()
+
+        self.assertIs(first, second)
+        self.assertEqual(fetch_index_quotes.call_count, 1)
+
+    def test_fetch_snapshot_cache_expires(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"snapshot_cache_ttl_seconds": 1}})
+        fixed_now = datetime(2026, 5, 14, 14, 52, 0)
+
+        with (
+            patch("fund_agent.market_snapshot.datetime") as dt_mock,
+            patch.object(client, "fetch_index_quotes", return_value=({}, [])) as fetch_index_quotes,
+            patch.object(client, "fetch_market_breadth", return_value=None),
+            patch.object(client, "fetch_recent_total_amount_history", return_value={}),
+            patch("fund_agent.market_snapshot.has_tushare_credentials", return_value=False),
+        ):
+            dt_mock.now.return_value = fixed_now
+            client.fetch_snapshot()
+            dt_mock.now.return_value = fixed_now + timedelta(seconds=2)
+            client.fetch_snapshot()
+
+        self.assertEqual(fetch_index_quotes.call_count, 2)
+
+    def test_fetch_market_breadth_uses_cache_within_ttl(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"breadth_cache_ttl_seconds": 30}})
+        fixed_now = datetime(2026, 5, 14, 14, 52, 0)
+        breadth = Mock()
+        breadth.warnings = ()
+
+        with (
+            patch("fund_agent.market_snapshot.datetime") as dt_mock,
+            patch.object(client, "fetch_market_breadth_from_eastmoney", return_value=breadth) as fetch_eastmoney,
+        ):
+            dt_mock.now.return_value = fixed_now
+            first = client.fetch_market_breadth()
+            dt_mock.now.return_value = fixed_now + timedelta(seconds=5)
+            second = client.fetch_market_breadth()
+
+        self.assertIs(first, second)
+        self.assertEqual(fetch_eastmoney.call_count, 1)
+
+    def test_request_json_reuses_session(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"per_host_retries": 1}})
+        response = Mock()
+        response.json.return_value = {"data": {}}
+        response.raise_for_status.return_value = None
+        session = Mock()
+        session.get.return_value = response
+
+        with patch.object(client, "_new_session", return_value=session) as new_session:
+            client._request_json(("https://example.test",), params={"pn": "1"})
+            client._request_json(("https://example.test",), params={"pn": "2"})
+
+        self.assertEqual(new_session.call_count, 1)
+
+    def test_strategy_profile_thresholds_drive_market_flow_signal(self) -> None:
+        client = BroadMarketClient(
+            settings={
+                "market_snapshot": {"per_host_retries": 1},
+                "strategy_profile": {
+                    "version": "unit-test-v2",
+                    "market_flow_risk_on_yuan": 1.0,
+                    "market_flow_risk_off_yuan": -1.0,
+                    "northbound_risk_on_yi": 1.0,
+                    "northbound_risk_off_yi": -1.0,
+                },
+            }
+        )
+
+        class _Frame:
+            empty = False
+
+            class _Row(dict):
+                def get(self, key, default=None):
+                    return super().get(key, default)
+
+            @property
+            def iloc(self):
+                class _ILoc:
+                    def __getitem__(self, index):
+                        return _Frame._Row({"net_amount": 2.0, "net_amount_rate": 0.1, "buy_elg_amount": 1.0, "buy_lg_amount": 1.0, "trade_date": "20260514"})
+
+                return _ILoc()
+
+        signal = client._build_market_flow_signal(_Frame())
+        self.assertIsNotNone(signal)
+        self.assertEqual(signal.signal, "risk_on")
 
 
 if __name__ == "__main__":

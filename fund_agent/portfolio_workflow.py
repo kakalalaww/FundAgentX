@@ -129,6 +129,39 @@ def run_portfolio_report(
     )
 
 
+def prepare_analysis_context(
+    *,
+    ledger_path: str | None = None,
+    db_path: str | None = None,
+    pending_orders_path: str | None = None,
+    transactions_path: str | None = None,
+    targets_path: str | None = None,
+    target_style: str = "aggressive",
+    analysis_mode: str = "full",
+    include_market_snapshot: bool = False,
+) -> tuple[PortfolioState, dict[str, FundSnapshot], BroadMarketSnapshot | None, str | None, str | None, str | None]:
+    state, pending_orders_resolved, transactions_source, target_source = build_portfolio_state_from_inputs(
+        ledger_path=ledger_path,
+        db_path=db_path,
+        pending_orders_path=pending_orders_path,
+        transactions_path=transactions_path,
+        targets_path=targets_path,
+        target_style=target_style,
+    )
+    client = EastmoneyClient()
+    codes = sorted({item.fund_code for item in state.positions}.union(item.fund_code for item in state.pending_orders))
+    snapshots = client.fetch_snapshots(codes, fast=analysis_mode == "fast")
+    market_snapshot = BroadMarketClient().fetch_snapshot() if include_market_snapshot else None
+    return (
+        state,
+        snapshots,
+        market_snapshot,
+        pending_orders_resolved,
+        transactions_source,
+        target_source,
+    )
+
+
 def build_portfolio_state_from_inputs(
     *,
     ledger_path: str | None = None,

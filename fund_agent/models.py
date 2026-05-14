@@ -120,6 +120,40 @@ class TacticalSignal:
 
 
 @dataclass(frozen=True)
+class StrategyProfile:
+    version: str
+    execution_cutoff_hour: int = 15
+    latest_execute_time: str = "14:56 Asia/Shanghai"
+    crowded_top3_weight: float = 0.82
+    crowded_single_fund_weight: float = 0.40
+    focus_fund_min_weight: float = 0.08
+    market_flow_risk_on_yuan: float = 5e10
+    market_flow_risk_off_yuan: float = -5e10
+    northbound_risk_on_yi: float = 50.0
+    northbound_risk_off_yi: float = -50.0
+
+
+@dataclass(frozen=True)
+class TradeExecutionObservability:
+    strategy_version: str
+    block_stage: str
+    data_sources: dict[str, str]
+    key_data_missing: tuple[str, ...] = ()
+    downgrade_reasons: tuple[str, ...] = ()
+    state_warnings: tuple[str, ...] = ()
+    market_warnings: tuple[str, ...] = ()
+    board_warnings: tuple[str, ...] = ()
+    candidate_action_count: int = 0
+    actionable_action_count: int = 0
+    blocked_action_count: int = 0
+    market_is_weak: bool = False
+    structure_is_crowded: bool = False
+    dominant_theme_weak: bool = False
+    used_generated_targets: bool = False
+    key_metrics: dict[str, float | int | str | None] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
 class ThemeTacticalContext:
     fund_code: str
     theme_name: str
@@ -290,3 +324,46 @@ class SessionArtifacts:
     portfolio_report_path: str | None = None
     briefing_report_path: str | None = None
     rebalance_report_path: str | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionRunRecord:
+    run_id: str
+    generated_at: datetime
+    effective_time: datetime
+    strategy_version: str
+    portfolio_source_path: str
+    pending_orders_path: str | None
+    targets_source_path: str | None
+    transactions_source_path: str | None
+    decision: str
+    confidence: str
+    latest_execute_time: str
+    used_generated_targets: bool
+    report_path: str | None = None
+    observability_path: str | None = None
+    markdown: str = ""
+    observability_payload: dict[str, object] = field(default_factory=dict)
+    order_rows: tuple[dict[str, object], ...] = ()
+    evidence_items: tuple[dict[str, object], ...] = ()
+    invalidation_items: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ExecutionReviewRecord:
+    run_id: str
+    fund_code: str
+    review_stage: str
+    order_status: str
+    review_time: datetime
+    actual_action: str = ""
+    actual_amount: float | None = None
+    actual_shares: float | None = None
+    actual_nav: float | None = None
+    trade_date: date | None = None
+    confirm_date: date | None = None
+    next_day_pnl_pct: float | None = None
+    thesis_verdict: str = ""
+    misjudgment_reason: str = ""
+    verification_note: str = ""
+    synced_transaction: bool = False

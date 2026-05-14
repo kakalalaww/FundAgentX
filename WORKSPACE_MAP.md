@@ -41,6 +41,17 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 
 这是尾盘执行唯一优先入口。
 
+建议正式执行时加上：
+
+- `--output-dir reports`
+- `--write-db tmp-review/state.db`
+
+这样会同步落地：
+
+- 执行 Markdown 记录
+- observability JSON
+- SQLite 中的 execution run 元数据
+
 ### 3. 盘中简报与结构分析
 
 - `python -m fund_agent briefing --ledger <path> --fast`
@@ -61,6 +72,7 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 - `python -m fund_agent transactions template --output <path>`
 - `python -m fund_agent state rebuild --ledger <path> --targets <path> --json`
 - `python -m fund_agent ledger-db stats --db <path>`
+- `python -m fund_agent execution-review --db <path> --run-id <id> --fund-code <code> --review-stage next_day --order-status reviewed`
 
 ## 数据层优先级
 
@@ -265,6 +277,7 @@ python -m fund_agent diagnose --ledger <path>
 
 - 新线程先看 `workspace-map` 或 `doctor`，不要直接拍脑袋拼链路
 - 同日尾盘动作优先走 `trade-execution`
+- `trade-execution` 生成的 `run_id`、执行报告和 observability 文件要保留，并在确认后/次日用 `execution-review` 回写闭环
 - Probe-only 的 Tushare 端点不能直接拿来当交易硬开关
 - 关键实时字段缺失且会影响方向判断时，必须降级为 `只做计划不执行`
 - 本地账本与待确认订单是组合真相，外部数据只做增强

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 from .models import AdvisorReport, PortfolioReport, RebalancePlan
 
@@ -39,6 +41,57 @@ def write_advisor_report(report: AdvisorReport, output_dir: str | Path) -> Path:
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     output_path = target_dir / f"advisor_report_{timestamp}.md"
     output_path.write_text(_render_advisor_markdown(report), encoding="utf-8")
+    return output_path
+
+
+def write_trade_execution_report(result: Any, output_dir: str | Path) -> Path:
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = result.effective_time.strftime("%Y%m%d_%H%M%S")
+    output_path = target_dir / f"trade_execution_{timestamp}_{result.run_id}.md"
+    output_path.write_text(_render_trade_execution_report(result), encoding="utf-8")
+    return output_path
+
+
+def write_execution_observability_report(result: Any, output_dir: str | Path) -> Path:
+    target_dir = Path(output_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    timestamp = result.effective_time.strftime("%Y%m%d_%H%M%S")
+    output_path = target_dir / f"trade_execution_observability_{timestamp}_{result.run_id}.json"
+    payload = {
+        "run_id": result.run_id,
+        "strategy_version": result.strategy_version,
+        "portfolio_source_path": result.portfolio_source_path,
+        "pending_orders_path": result.pending_orders_path,
+        "targets_source_path": result.target_source_path,
+        "transactions_source_path": result.transactions_source_path,
+        "decision": result.decision,
+        "confidence": result.confidence,
+        "effective_time": result.effective_time.isoformat(sep=" "),
+        "latest_execute_time": result.latest_execute_time,
+        "order_rows": list(result.order_rows),
+        "evidence_items": list(result.evidence_items),
+        "invalidation_items": list(result.invalidation_items),
+        "observability": {
+            "strategy_version": result.observability.strategy_version,
+            "block_stage": result.observability.block_stage,
+            "data_sources": dict(result.observability.data_sources),
+            "key_data_missing": list(result.observability.key_data_missing),
+            "downgrade_reasons": list(result.observability.downgrade_reasons),
+            "state_warnings": list(result.observability.state_warnings),
+            "market_warnings": list(result.observability.market_warnings),
+            "board_warnings": list(result.observability.board_warnings),
+            "candidate_action_count": result.observability.candidate_action_count,
+            "actionable_action_count": result.observability.actionable_action_count,
+            "blocked_action_count": result.observability.blocked_action_count,
+            "market_is_weak": result.observability.market_is_weak,
+            "structure_is_crowded": result.observability.structure_is_crowded,
+            "dominant_theme_weak": result.observability.dominant_theme_weak,
+            "used_generated_targets": result.observability.used_generated_targets,
+            "key_metrics": dict(result.observability.key_metrics),
+        },
+    }
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return output_path
 
 
@@ -313,6 +366,38 @@ def _render_advisor_markdown(report: AdvisorReport) -> str:
         lines.append("")
         for item in report.warnings:
             lines.append(f"- {item}")
+    return "\n".join(lines)
+
+
+def _render_trade_execution_report(result: Any) -> str:
+    lines: list[str] = []
+    lines.append("# 尾盘执行记录")
+    lines.append("")
+    lines.append(f"- run_id: `{result.run_id}`")
+    lines.append(f"- effective_time: `{result.effective_time.strftime('%Y-%m-%d %H:%M:%S')}`")
+    lines.append(f"- strategy_version: `{result.strategy_version}`")
+    lines.append(f"- portfolio_source: `{result.portfolio_source_path}`")
+    lines.append(f"- pending_orders_source: `{result.pending_orders_path or 'none'}`")
+    lines.append(f"- targets_source: `{result.target_source_path or 'none'}`")
+    lines.append(f"- transactions_source: `{result.transactions_source_path or 'none'}`")
+    lines.append(f"- decision: `{result.decision}`")
+    lines.append(f"- confidence: `{result.confidence}`")
+    lines.append(f"- latest_execute_time: `{result.latest_execute_time}`")
+    lines.append("")
+    lines.append("## 执行结论")
+    lines.append("")
+    lines.append(result.markdown)
+    lines.append("")
+    lines.append("## 可观测性摘要")
+    lines.append("")
+    lines.append(f"- block_stage: `{result.observability.block_stage}`")
+    lines.append(f"- key_data_missing: `{', '.join(result.observability.key_data_missing) or 'none'}`")
+    lines.append(f"- downgrade_reasons: `{', '.join(result.observability.downgrade_reasons) or 'none'}`")
+    lines.append(f"- blocked_action_count: `{result.observability.blocked_action_count}`")
+    lines.append(f"- actionable_action_count: `{result.observability.actionable_action_count}`")
+    lines.append(f"- market_is_weak: `{result.observability.market_is_weak}`")
+    lines.append(f"- structure_is_crowded: `{result.observability.structure_is_crowded}`")
+    lines.append(f"- dominant_theme_weak: `{result.observability.dominant_theme_weak}`")
     return "\n".join(lines)
 
 

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import unittest
 from datetime import date
+from unittest.mock import patch
 
-from fund_agent.board_watch import build_fund_board_link, build_history_compare, build_representative_stock_flow
+from fund_agent.board_watch import EastmoneyBoardClient, build_fund_board_link, build_history_compare, build_representative_stock_flow
 from fund_agent.models import FundHolding, FundSnapshot
 
 
@@ -88,6 +89,33 @@ class FundBoardLinkTest(unittest.TestCase):
 
         self.assertEqual(len(result["items"]), 2)
         self.assertAlmostEqual(result["matched_weight_pct"], 18.0)
+
+
+class BuildSnapshotReuseTest(unittest.TestCase):
+    def test_build_snapshot_uses_injected_fund_snapshot_without_refetch(self) -> None:
+        client = EastmoneyBoardClient()
+        snapshot = FundSnapshot(
+            code="025832",
+            name="天弘中证电网设备主题指数A",
+            fund_type="权益指数",
+            latest_nav_date=date(2026, 5, 8),
+            latest_nav=1.43,
+            estimated_nav=1.4295,
+            estimated_change_pct=-0.31,
+            estimated_time=None,
+            top_holdings=(FundHolding("600406", "国电南瑞", 8.0),),
+        )
+        with (
+            patch.object(client, "resolve_board", return_value=("BK0457", "电网设备")),
+            patch.object(client, "fetch_board_spot", return_value={}),
+            patch.object(client, "fetch_board_constituents", return_value=[]),
+            patch.object(client, "fetch_board_history", return_value=[]),
+            patch.object(client, "_attach_tushare_theme_context"),
+            patch("fund_agent.board_watch.EastmoneyClient.fetch_snapshot") as fetch_snapshot,
+        ):
+            client.build_snapshot("BK0457", fund_code="025832", fund_snapshot=snapshot)
+
+        fetch_snapshot.assert_not_called()
 
 
 if __name__ == "__main__":

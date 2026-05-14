@@ -14,6 +14,18 @@
     "single_category_warn": 0.85,
     "single_stock_overlap_warn": 0.12
   },
+  "strategy_profile": {
+    "version": "fund-workspace-v1",
+    "execution_cutoff_hour": 15,
+    "latest_execute_time": "14:56 Asia/Shanghai",
+    "crowded_top3_weight": 0.82,
+    "crowded_single_fund_weight": 0.40,
+    "focus_fund_min_weight": 0.08,
+    "market_flow_risk_on_yuan": 50000000000.0,
+    "market_flow_risk_off_yuan": -50000000000.0,
+    "northbound_risk_on_yi": 50.0,
+    "northbound_risk_off_yi": -50.0
+  },
   "data_sources": {
     "max_workers": 6,
     "detail_cache_ttl_seconds": 1800,

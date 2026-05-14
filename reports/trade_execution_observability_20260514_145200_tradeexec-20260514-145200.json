@@ -1,0 +1,132 @@
+{
+  "run_id": "tradeexec-20260514-145200",
+  "strategy_version": "fund-workspace-v1",
+  "portfolio_source_path": "D:\\fund-workspace\\data\\holdings_20260513_held.csv",
+  "pending_orders_path": "D:\\fund-workspace\\data\\pending_orders_20260514_tail_close.csv",
+  "targets_source_path": "D:\\fund-workspace\\tmp-review\\targets.generated.csv",
+  "transactions_source_path": null,
+  "decision": "只做计划不执行",
+  "confidence": "中",
+  "effective_time": "2026-05-14 14:52:00+08:00",
+  "latest_execute_time": "14:56 Asia/Shanghai",
+  "order_rows": [
+    {
+      "fund": "110020 易方达沪深300ETF联接A",
+      "action": "持有/不动",
+      "amount": "0 元",
+      "time": "14:56 Asia/Shanghai",
+      "trigger": "当前不满足新增风险动作门槛",
+      "cancel": "若 15:00 前市场与主仓主题同步转强，再重新评估",
+      "why_now": "因为市场偏弱，现在动手的胜率不高。"
+    },
+    {
+      "fund": "025832 天弘中证电网设备主题指数A",
+      "action": "持有/不动",
+      "amount": "0 元",
+      "time": "14:56 Asia/Shanghai",
+      "trigger": "当前不满足新增风险动作门槛",
+      "cancel": "若 15:00 前市场与主仓主题同步转强，再重新评估",
+      "why_now": "因为市场偏弱，现在动手的胜率不高。"
+    },
+    {
+      "fund": "000216 华安黄金ETF联接A",
+      "action": "持有/不动",
+      "amount": "0 元",
+      "time": "14:56 Asia/Shanghai",
+      "trigger": "当前不满足新增风险动作门槛",
+      "cancel": "若 15:00 前市场与主仓主题同步转强，再重新评估",
+      "why_now": "因为市场偏弱，现在动手的胜率不高。"
+    },
+    {
+      "fund": "021033 易方达储能电池ETF联接A",
+      "action": "持有/不动",
+      "amount": "0 元",
+      "time": "14:56 Asia/Shanghai",
+      "trigger": "当前不满足新增风险动作门槛",
+      "cancel": "若 15:00 前市场与主仓主题同步转强，再重新评估",
+      "why_now": "因为市场偏弱，现在动手的胜率不高。"
+    }
+  ],
+  "evidence_items": [
+    {
+      "metric": "两市成交额及较5日均额变化",
+      "value": "33881.09亿，较5日均额 28.52%",
+      "conclusion": "成交放大但不代表可直接加仓，仍需看内部结构",
+      "time": "2026-05-14 23:48 Asia/Shanghai"
+    },
+    {
+      "metric": "上证当日涨跌幅",
+      "value": "-1.52%",
+      "conclusion": "指数走弱",
+      "time": "2026-05-14 23:48 Asia/Shanghai"
+    },
+    {
+      "metric": "深成当日涨跌幅",
+      "value": "-2.14%",
+      "conclusion": "指数走弱",
+      "time": "2026-05-14 23:48 Asia/Shanghai"
+    },
+    {
+      "metric": "全市场上涨/下跌家数",
+      "value": "上涨 1047 / 下跌 4387",
+      "conclusion": "市场内部明显偏弱",
+      "time": "2026-05-14 14:52 Asia/Shanghai"
+    },
+    {
+      "metric": "大盘主力资金",
+      "value": "大盘主力净流入 -1740.41亿，净占比 -5.18%，超大单 -1044.30亿，大单 -696.11亿；北向 413427.26 亿，南向 53643.04 亿",
+      "conclusion": "市场资金信号为 divergent",
+      "time": "2026-05-14 23:48 Asia/Shanghai"
+    },
+    {
+      "metric": "创业板当日涨跌幅",
+      "value": "-2.16%",
+      "conclusion": "指数走弱",
+      "time": "2026-05-14 23:48 Asia/Shanghai"
+    }
+  ],
+  "invalidation_items": [
+    "若当前时间到达 15:00 Asia/Shanghai 仍未完成当日有效申购判断，立即转为只做计划不执行。数据时间：2026-05-14 14:52 Asia/Shanghai",
+    "若全市场上涨/下跌家数、两市成交额或主仓主题板块三者中任一关键字段失真或不可得，立即暂停今天全部操作。数据时间：2026-05-14 14:52 Asia/Shanghai",
+    "若市场主力资金信号继续维持 divergent 或进一步转弱，不执行新增风险动作。数据时间：2026-05-14 23:48 Asia/Shanghai",
+    "若 BK0457 板块尾盘再次走弱且基金估值不同步修复，暂停今天全部操作。数据时间：2026-05-14 14:52 Asia/Shanghai"
+  ],
+  "observability": {
+    "strategy_version": "fund-workspace-v1",
+    "block_stage": "market_weak",
+    "data_sources": {
+      "portfolio_truth": "ledger_or_db",
+      "fund_quotes": "eastmoney_fundgz/pingzhongdata/fundf10",
+      "market_snapshot": "eastmoney_push2+tencent_fallback+tushare_optional",
+      "board_watch": "eastmoney_board_watch+tushare_optional"
+    },
+    "key_data_missing": [],
+    "downgrade_reasons": [
+      "market_risk_off"
+    ],
+    "state_warnings": [],
+    "market_warnings": [
+      "market_breadth_fallback_used: primary=eastmoney_clist_paged:https://82.push2.eastmoney.com/api/qt/clist/get#attempt1: HTTPSConnectionPool(host='82.push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/clist/get?pz=200&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f742...; fallback=tencent_rank_paged"
+    ],
+    "board_warnings": [
+      "025832:constituents_unavailable: HTTPSConnectionPool(host='29.push2.eastmoney.com', port=443): Max retries exceeded with url: /api/qt/clist/get?pn=1&pz=500&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f3&fs=b%3ABK0457+f%3A%2150&fields=f1%2Cf2%2Cf3%2Cf4%2Cf5%2Cf6%2Cf7%2Cf8%2Cf9%2Cf10%2Cf12%2Cf13%2Cf14%2Cf15%2Cf16%2Cf17%2Cf18%2Cf20%2Cf21%2Cf23%2Cf24%2Cf25%2Cf22%2Cf11%2Cf62%2Cf128%2Cf136%2Cf115%2Cf152%2Cf45 (Caused by ProxyError('Unable to connect to proxy', RemoteDisconnected('Remote end closed connection without response')))"
+    ],
+    "candidate_action_count": 6,
+    "actionable_action_count": 1,
+    "blocked_action_count": 5,
+    "market_is_weak": true,
+    "structure_is_crowded": false,
+    "dominant_theme_weak": false,
+    "used_generated_targets": false,
+    "key_metrics": {
+      "top3_weight": 0.816692,
+      "max_single_fund_weight": 0.325339,
+      "pending_order_count": 7,
+      "market_total_amount_yuan": 3388108890000.0,
+      "market_amount_vs_5d_pct": 28.522619353118415,
+      "breadth_up_count": 1047,
+      "breadth_down_count": 4387,
+      "market_flow_signal": "divergent"
+    }
+  }
+}

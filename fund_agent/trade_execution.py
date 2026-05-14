@@ -1,27 +1,34 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from .config import load_settings
 from .board_watch import EastmoneyBoardClient
 from .execution_rules import evaluate_execution_constraints
 from .market_snapshot import BroadMarketClient
 from .models import (
     BroadMarketSnapshot,
+    ExecutionRunRecord,
+    FundSnapshot,
     PendingOrder,
     PositionReport,
     RebalanceAction,
     RebalancePlan,
     TargetProfile,
+    TradeExecutionObservability,
 )
+from .reporting import write_execution_observability_report, write_trade_execution_report
 from .planning import build_rebalance_plan, rebuild_plan_with_actions
 from .portfolio_workflow import (
     build_portfolio_report,
     build_portfolio_state_from_inputs,
     positions_with_pending_orders,
 )
+from .strategy import load_strategy_profile
 from .targets import generate_target_profiles
 from .theme_registry import get_theme_registry_entry
 
@@ -54,6 +61,7 @@ class TradeExecutionConfig:
 
 @dataclass(frozen=True)
 class TradeExecutionResult:
+    run_id: str
     markdown: str
     decision: str
     confidence: str
@@ -61,11 +69,23 @@ class TradeExecutionResult:
     latest_execute_time: str
     used_generated_targets: bool
     target_source_path: str | None
+    portfolio_source_path: str
+    pending_orders_path: str | None
+    transactions_source_path: str | None
+    strategy_version: str
+    report_path: str | None
+    observability_path: str | None
+    observability: TradeExecutionObservability
+    order_rows: tuple[dict[str, object], ...]
+    evidence_items: tuple[dict[str, object], ...]
+    invalidation_items: tuple[str, ...]
 
 
 def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
+    settings = load_settings()
+    strategy_profile = load_strategy_profile(settings)
     now = _resolve_now(config.now, config.simulate_time)
-    state, pending_path, _, explicit_target_source = build_portfolio_state_from_inputs(
+    state, pending_path, transactions_source, explicit_target_source = build_portfolio_state_from_inputs(
         ledger_path=config.ledger_path,
         db_path=config.db_path,
         pending_orders_path=config.pending_orders_path,
@@ -90,7 +110,7 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
         used_generated_targets = True
         target_source_path = "generated_from_current_holdings"
 
-    market_snapshot = BroadMarketClient().fetch_snapshot()
+    market_snapshot = BroadMarketClient(settings=settings).fetch_snapshot()
 
     from .datasource import EastmoneyClient
 
@@ -113,6 +133,7 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
     board_snapshots = _collect_board_snapshots(
         focus_funds=_normalize_codes(config.focus_funds) or _infer_focus_funds(state.positions, expected_report.positions),
         focus_boards=config.focus_boards,
+        preloaded_snapshots=snapshots,
     )
     plan = _build_execution_plan(
         expected_report=expected_report,
@@ -126,6 +147,7 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
 
     context = _evaluate_context(
         now=now,
+        strategy_profile=strategy_profile,
         confirmed_report=confirmed_report,
         expected_report=expected_report,
         market_snapshot=market_snapshot,
@@ -133,9 +155,12 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
         pending_orders=state.pending_orders,
         plan=plan,
         used_generated_targets=used_generated_targets,
+        state_warnings=state.warnings,
     )
     markdown = _render_trade_execution_markdown(context)
+    run_id = now.strftime("tradeexec-%Y%m%d-%H%M%S")
     return TradeExecutionResult(
+        run_id=run_id,
         markdown=markdown,
         decision=context["decision"],
         confidence=context["confidence"],
@@ -143,10 +168,30 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
         latest_execute_time=context["latest_execute_time"],
         used_generated_targets=used_generated_targets,
         target_source_path=target_source_path,
+        portfolio_source_path=state.source_path,
+        pending_orders_path=pending_path,
+        transactions_source_path=transactions_source,
+        strategy_version=strategy_profile.version,
+        report_path=None,
+        observability_path=None,
+        observability=context["observability"],
+        order_rows=tuple(context["order_rows"]),
+        evidence_items=tuple(context["evidence_items"]),
+        invalidation_items=tuple(context["invalidation_items"]),
     )
 
 
 def resolve_default_input_path(kind: str) -> str | None:
+    dynamic_defaults = {
+        "ledger": ((Path.cwd() / "data").resolve(), "holdings_*_held.csv"),
+        "pending_orders": ((Path.cwd() / "data").resolve(), "pending_orders_*.csv"),
+    }
+    dynamic = dynamic_defaults.get(kind)
+    if dynamic is not None:
+        latest = _latest_matching_file(dynamic[0], dynamic[1])
+        if latest is not None:
+            return str(latest)
+
     mapping = {
         "ledger": DEFAULT_LEDGER_PATH,
         "pending_orders": DEFAULT_PENDING_ORDERS_PATH,
@@ -159,6 +204,13 @@ def resolve_default_input_path(kind: str) -> str | None:
     if not resolved.exists():
         return None
     return str(resolved)
+
+
+def _latest_matching_file(root: Path, pattern: str) -> Path | None:
+    if not root.exists():
+        return None
+    matches = sorted(root.glob(pattern), key=lambda item: item.stat().st_mtime, reverse=True)
+    return matches[0].resolve() if matches else None
 
 
 def _build_execution_plan(
@@ -197,6 +249,7 @@ def _build_execution_plan(
 def _evaluate_context(
     *,
     now: datetime,
+    strategy_profile,
     confirmed_report,
     expected_report,
     market_snapshot: BroadMarketSnapshot,
@@ -204,18 +257,25 @@ def _evaluate_context(
     pending_orders: list[PendingOrder],
     plan: RebalancePlan | None,
     used_generated_targets: bool,
+    state_warnings: list[str],
 ) -> dict[str, object]:
     decision = "只做计划不执行"
     confidence = "高"
-    latest_execute_time = "14:56 Asia/Shanghai"
+    latest_execute_time = strategy_profile.latest_execute_time
     execution_summary = ""
+    downgrade_reasons: list[str] = []
 
     key_data_missing: list[str] = []
     market_is_weak = False
     structure_is_crowded = False
     dominant_theme_weak = False
+    block_stage = "precheck"
+    candidate_actions = _extract_candidate_actions(plan)
+    blocked_action_count = len(plan.actions) - len(candidate_actions) if plan is not None else 0
 
-    if now.hour >= 15:
+    if now.hour >= strategy_profile.execution_cutoff_hour:
+        block_stage = "time_cutoff"
+        downgrade_reasons.append("after_execution_cutoff")
         execution_summary = "当前时间已过 15:00，按纪律只能保留计划，不执行当日场外申购。"
     else:
         required_index_lines = _build_index_evidence(market_snapshot)
@@ -233,23 +293,36 @@ def _evaluate_context(
         ) or _all_major_indices_negative(market_snapshot)
 
         top3_weight = sum(item.weight for item in expected_report.positions[:3])
-        structure_is_crowded = top3_weight >= 0.82 or any(item.weight >= 0.40 for item in expected_report.positions)
+        structure_is_crowded = (
+            top3_weight >= strategy_profile.crowded_top3_weight
+            or any(item.weight >= strategy_profile.crowded_single_fund_weight for item in expected_report.positions)
+        )
 
         dominant_theme_weak = _dominant_theme_is_weak(expected_report.positions, board_snapshots, market_snapshot)
 
         if key_data_missing:
+            block_stage = "missing_key_data"
+            downgrade_reasons.append("key_realtime_fields_missing")
             execution_summary = "关键实时字段缺失且会影响方向判断，按纪律只做计划不执行。"
         elif market_is_weak and dominant_theme_weak:
+            block_stage = "market_and_theme_weak"
+            downgrade_reasons.append("market_and_dominant_theme_weak")
             execution_summary = "市场与主仓主题同时偏弱，今天新增风险敞口的胜率不够，不执行。"
         elif market_is_weak:
+            block_stage = "market_weak"
+            downgrade_reasons.append("market_risk_off")
             execution_summary = "市场整体仍是 risk_off / 普跌结构，今天不放行新增风险动作。"
         elif structure_is_crowded and dominant_theme_weak:
+            block_stage = "crowded_and_theme_weak"
+            downgrade_reasons.append("crowded_structure_with_weak_theme")
             execution_summary = "组合已偏拥挤，主仓主题又未给出承接确认，不执行。"
         else:
-            candidate_actions = _extract_candidate_actions(plan)
             if not candidate_actions:
+                block_stage = "no_actionable_plan"
+                downgrade_reasons.append("no_actionable_candidate_actions")
                 execution_summary = "当前没有通过约束筛选的新增动作，维持持有不动。"
             else:
+                block_stage = "actionable"
                 first_action = candidate_actions[0]
                 decision = _decide_action_label(first_action)
                 confidence = "中"
@@ -285,7 +358,41 @@ def _evaluate_context(
     )
 
     if decision == "只做计划不执行":
-        confidence = "高" if key_data_missing or now.hour >= 15 or (market_is_weak and dominant_theme_weak) else "中"
+        confidence = "高" if key_data_missing or now.hour >= strategy_profile.execution_cutoff_hour or (market_is_weak and dominant_theme_weak) else "中"
+
+    board_warnings = _collect_board_warnings(board_snapshots)
+    observability = TradeExecutionObservability(
+        strategy_version=strategy_profile.version,
+        block_stage=block_stage,
+        data_sources={
+            "portfolio_truth": "ledger_or_db",
+            "fund_quotes": "eastmoney_fundgz/pingzhongdata/fundf10",
+            "market_snapshot": "eastmoney_push2+tencent_fallback+tushare_optional",
+            "board_watch": "eastmoney_board_watch+tushare_optional",
+        },
+        key_data_missing=tuple(key_data_missing),
+        downgrade_reasons=tuple(downgrade_reasons),
+        state_warnings=tuple(state_warnings),
+        market_warnings=tuple(market_snapshot.warnings),
+        board_warnings=tuple(board_warnings),
+        candidate_action_count=len(plan.actions) if plan is not None else 0,
+        actionable_action_count=len(candidate_actions),
+        blocked_action_count=blocked_action_count,
+        market_is_weak=market_is_weak,
+        structure_is_crowded=structure_is_crowded,
+        dominant_theme_weak=dominant_theme_weak,
+        used_generated_targets=used_generated_targets,
+        key_metrics={
+            "top3_weight": round(sum(item.weight for item in expected_report.positions[:3]), 6) if expected_report.positions else 0.0,
+            "max_single_fund_weight": round(max((item.weight for item in expected_report.positions), default=0.0), 6),
+            "pending_order_count": len(pending_orders),
+            "market_total_amount_yuan": market_snapshot.total_amount_yuan,
+            "market_amount_vs_5d_pct": market_snapshot.amount_vs_5d_pct,
+            "breadth_up_count": market_snapshot.breadth.up_count if market_snapshot.breadth is not None else None,
+            "breadth_down_count": market_snapshot.breadth.down_count if market_snapshot.breadth is not None else None,
+            "market_flow_signal": market_snapshot.market_flow.signal if market_snapshot.market_flow is not None else None,
+        },
+    )
 
     return {
         "decision": decision,
@@ -296,6 +403,7 @@ def _evaluate_context(
         "evidence_items": evidence_items,
         "invalidation_items": invalidation_items,
         "used_generated_targets": used_generated_targets,
+        "observability": observability,
     }
 
 
@@ -554,7 +662,12 @@ def _build_index_evidence(snapshot: BroadMarketSnapshot) -> list[dict[str, str]]
     return items
 
 
-def _collect_board_snapshots(*, focus_funds: tuple[str, ...], focus_boards: tuple[str, ...]) -> dict[str, dict[str, object]]:
+def _collect_board_snapshots(
+    *,
+    focus_funds: tuple[str, ...],
+    focus_boards: tuple[str, ...],
+    preloaded_snapshots: dict[str, FundSnapshot] | None = None,
+) -> dict[str, dict[str, object]]:
     client = EastmoneyBoardClient()
     snapshots: dict[str, dict[str, object]] = {}
     for fund_code in focus_funds:
@@ -562,7 +675,11 @@ def _collect_board_snapshots(*, focus_funds: tuple[str, ...], focus_boards: tupl
         if entry is None or not entry.board_code:
             continue
         try:
-            snapshots[fund_code] = client.build_snapshot(entry.board_code, fund_code=fund_code)
+            snapshots[fund_code] = client.build_snapshot(
+                entry.board_code,
+                fund_code=fund_code,
+                fund_snapshot=(preloaded_snapshots or {}).get(fund_code),
+            )
         except Exception:
             continue
     for board_code in focus_boards:
@@ -575,11 +692,95 @@ def _collect_board_snapshots(*, focus_funds: tuple[str, ...], focus_boards: tupl
 
 
 def _infer_focus_funds(positions, reports: list[PositionReport]) -> tuple[str, ...]:
-    candidates = [item.fund_code for item in reports if get_theme_registry_entry(item.fund_code) and item.weight >= 0.08]
+    profile = load_strategy_profile()
+    candidates = [item.fund_code for item in reports if get_theme_registry_entry(item.fund_code) and item.weight >= profile.focus_fund_min_weight]
     if candidates:
         return tuple(candidates[:3])
     fallback = [item.fund_code for item in positions if get_theme_registry_entry(item.fund_code)]
     return tuple(fallback[:3])
+
+
+def persist_trade_execution_result(
+    result: TradeExecutionResult,
+    *,
+    output_dir: str | Path = "reports",
+) -> TradeExecutionResult:
+    report_path = write_trade_execution_report(result, output_dir)
+    observability_path = write_execution_observability_report(result, output_dir)
+    return TradeExecutionResult(
+        run_id=result.run_id,
+        markdown=result.markdown,
+        decision=result.decision,
+        confidence=result.confidence,
+        effective_time=result.effective_time,
+        latest_execute_time=result.latest_execute_time,
+        used_generated_targets=result.used_generated_targets,
+        target_source_path=result.target_source_path,
+        portfolio_source_path=result.portfolio_source_path,
+        pending_orders_path=result.pending_orders_path,
+        transactions_source_path=result.transactions_source_path,
+        strategy_version=result.strategy_version,
+        report_path=str(report_path.resolve()),
+        observability_path=str(observability_path.resolve()),
+        observability=result.observability,
+        order_rows=result.order_rows,
+        evidence_items=result.evidence_items,
+        invalidation_items=result.invalidation_items,
+    )
+
+
+def build_execution_run_record(result: TradeExecutionResult) -> ExecutionRunRecord:
+    return ExecutionRunRecord(
+        run_id=result.run_id,
+        generated_at=datetime.now(SH_TZ),
+        effective_time=result.effective_time,
+        strategy_version=result.strategy_version,
+        portfolio_source_path=result.portfolio_source_path,
+        pending_orders_path=result.pending_orders_path,
+        targets_source_path=result.target_source_path,
+        transactions_source_path=result.transactions_source_path,
+        decision=result.decision,
+        confidence=result.confidence,
+        latest_execute_time=result.latest_execute_time,
+        used_generated_targets=result.used_generated_targets,
+        report_path=result.report_path,
+        observability_path=result.observability_path,
+        markdown=result.markdown,
+        observability_payload=trade_execution_observability_to_dict(result.observability),
+        order_rows=result.order_rows,
+        evidence_items=result.evidence_items,
+        invalidation_items=result.invalidation_items,
+    )
+
+
+def trade_execution_observability_to_dict(observability: TradeExecutionObservability) -> dict[str, object]:
+    return {
+        "strategy_version": observability.strategy_version,
+        "block_stage": observability.block_stage,
+        "data_sources": dict(observability.data_sources),
+        "key_data_missing": list(observability.key_data_missing),
+        "downgrade_reasons": list(observability.downgrade_reasons),
+        "state_warnings": list(observability.state_warnings),
+        "market_warnings": list(observability.market_warnings),
+        "board_warnings": list(observability.board_warnings),
+        "candidate_action_count": observability.candidate_action_count,
+        "actionable_action_count": observability.actionable_action_count,
+        "blocked_action_count": observability.blocked_action_count,
+        "market_is_weak": observability.market_is_weak,
+        "structure_is_crowded": observability.structure_is_crowded,
+        "dominant_theme_weak": observability.dominant_theme_weak,
+        "used_generated_targets": observability.used_generated_targets,
+        "key_metrics": dict(observability.key_metrics),
+    }
+
+
+def _collect_board_warnings(board_snapshots: dict[str, dict[str, object]]) -> list[str]:
+    warnings: list[str] = []
+    for key, snapshot in board_snapshots.items():
+        errors = snapshot.get("errors") or []
+        for item in errors:
+            warnings.append(f"{key}:{item}")
+    return warnings
 
 
 def _extract_candidate_actions(plan: RebalancePlan | None) -> list[RebalanceAction]:

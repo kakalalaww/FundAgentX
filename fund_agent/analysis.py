@@ -6,15 +6,17 @@ from typing import Any
 
 from .config import load_settings
 from .models import FundSnapshot, LedgerPosition, PortfolioReport, PositionReport
+from .strategy import load_strategy_profile
 from .theme_registry import resolve_theme_name
 
 
 class PortfolioAnalyzer:
     def __init__(self, settings: dict[str, Any] | None = None) -> None:
         resolved = settings or load_settings()
+        profile = load_strategy_profile(resolved)
         thresholds = resolved.get("risk_thresholds", {}) if isinstance(resolved, dict) else {}
         self.single_fund_weight_warn = float(thresholds.get("single_fund_weight_warn", 0.40))
-        self.top3_weight_warn = float(thresholds.get("top3_weight_warn", 0.75))
+        self.top3_weight_warn = float(thresholds.get("top3_weight_warn", profile.crowded_top3_weight))
         self.single_category_warn = float(thresholds.get("single_category_warn", 0.70))
         self.single_stock_overlap_warn = float(thresholds.get("single_stock_overlap_warn", 0.12))
 

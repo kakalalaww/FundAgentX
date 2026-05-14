@@ -29,6 +29,12 @@ Use this local skill whenever holdings come from screenshots, exports, or manual
    - treat the asset-detail page as the source of truth for `shares`, `cost_nav`, `held amount`, and `pending amount`
    - use the overview page only as a portfolio-level cross-check for total assets and fund presence
 5. If screenshots mix held and pending capital, split them explicitly.
+   - If the screenshot set is from the app `交易记录` page rather than asset-detail holding pages:
+     - do not mutate the confirmed `held` ledger directly
+     - treat rows marked `交易进行中` or `份额待确认` as pending orders first
+     - write a latest `pending_orders_*.csv` truth snapshot for portfolio workflows
+     - when detail pages reveal order ids, order timestamps, or shown confirm dates, also archive them into a `transactions_*.csv` draft with `status=pending`
+     - only promote those records into confirmed holdings after a later holding-detail or confirmed-transaction screenshot proves shares landed
 6. Validate with:
    - `python -m fund_agent validate-ledger --ledger <path>`
 7. Route to:

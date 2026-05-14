@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import csv
+import json
 import sqlite3
 from datetime import date, datetime
 from pathlib import Path
 
 from .ledger import load_ledger
-from .models import LedgerPosition, TargetProfile, TransactionRecord
+from .models import ExecutionReviewRecord, ExecutionRunRecord, LedgerPosition, TargetProfile, TransactionRecord
 from .targets import load_target_profiles
 from .transactions import load_transactions
 
@@ -68,6 +69,55 @@ CREATE TABLE IF NOT EXISTS target_profiles (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_target_profiles_code ON target_profiles(fund_code);
+
+CREATE TABLE IF NOT EXISTS execution_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL UNIQUE,
+    generated_at TEXT NOT NULL,
+    effective_time TEXT NOT NULL,
+    strategy_version TEXT NOT NULL,
+    portfolio_source_path TEXT NOT NULL,
+    pending_orders_path TEXT,
+    targets_source_path TEXT,
+    transactions_source_path TEXT,
+    decision TEXT NOT NULL,
+    confidence TEXT NOT NULL,
+    latest_execute_time TEXT NOT NULL,
+    used_generated_targets INTEGER NOT NULL DEFAULT 0,
+    report_path TEXT,
+    observability_path TEXT,
+    markdown TEXT NOT NULL DEFAULT '',
+    observability_payload TEXT NOT NULL DEFAULT '{}',
+    order_rows_json TEXT NOT NULL DEFAULT '[]',
+    evidence_items_json TEXT NOT NULL DEFAULT '[]',
+    invalidation_items_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_execution_runs_effective_time ON execution_runs(effective_time);
+
+CREATE TABLE IF NOT EXISTS execution_reviews (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL,
+    fund_code TEXT NOT NULL,
+    review_stage TEXT NOT NULL,
+    order_status TEXT NOT NULL,
+    review_time TEXT NOT NULL,
+    actual_action TEXT NOT NULL DEFAULT '',
+    actual_amount REAL,
+    actual_shares REAL,
+    actual_nav REAL,
+    trade_date TEXT,
+    confirm_date TEXT,
+    next_day_pnl_pct REAL,
+    thesis_verdict TEXT NOT NULL DEFAULT '',
+    misjudgment_reason TEXT NOT NULL DEFAULT '',
+    verification_note TEXT NOT NULL DEFAULT '',
+    synced_transaction INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_execution_reviews_run_id ON execution_reviews(run_id);
 """
 
 
@@ -209,6 +259,107 @@ def import_targets_to_db(csv_path: str | Path, db_path: str | Path, *, replace: 
     finally:
         _finalize(conn)
     return len(profiles)
+
+
+def upsert_execution_run(record: ExecutionRunRecord, db_path: str | Path) -> None:
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        conn.execute(
+            """
+            INSERT INTO execution_runs (
+                run_id, generated_at, effective_time, strategy_version, portfolio_source_path,
+                pending_orders_path, targets_source_path, transactions_source_path, decision, confidence,
+                latest_execute_time, used_generated_targets, report_path, observability_path, markdown,
+                observability_payload, order_rows_json, evidence_items_json, invalidation_items_json,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(run_id) DO UPDATE SET
+                generated_at=excluded.generated_at,
+                effective_time=excluded.effective_time,
+                strategy_version=excluded.strategy_version,
+                portfolio_source_path=excluded.portfolio_source_path,
+                pending_orders_path=excluded.pending_orders_path,
+                targets_source_path=excluded.targets_source_path,
+                transactions_source_path=excluded.transactions_source_path,
+                decision=excluded.decision,
+                confidence=excluded.confidence,
+                latest_execute_time=excluded.latest_execute_time,
+                used_generated_targets=excluded.used_generated_targets,
+                report_path=excluded.report_path,
+                observability_path=excluded.observability_path,
+                markdown=excluded.markdown,
+                observability_payload=excluded.observability_payload,
+                order_rows_json=excluded.order_rows_json,
+                evidence_items_json=excluded.evidence_items_json,
+                invalidation_items_json=excluded.invalidation_items_json,
+                updated_at=excluded.updated_at
+            """,
+            (
+                record.run_id,
+                record.generated_at.isoformat(sep=" ", timespec="seconds"),
+                record.effective_time.isoformat(sep=" ", timespec="seconds"),
+                record.strategy_version,
+                record.portfolio_source_path,
+                record.pending_orders_path,
+                record.targets_source_path,
+                record.transactions_source_path,
+                record.decision,
+                record.confidence,
+                record.latest_execute_time,
+                1 if record.used_generated_targets else 0,
+                record.report_path,
+                record.observability_path,
+                record.markdown,
+                json.dumps(record.observability_payload, ensure_ascii=False),
+                json.dumps(list(record.order_rows), ensure_ascii=False),
+                json.dumps(list(record.evidence_items), ensure_ascii=False),
+                json.dumps(list(record.invalidation_items), ensure_ascii=False),
+                now,
+                now,
+            ),
+        )
+    finally:
+        _finalize(conn)
+
+
+def insert_execution_review(record: ExecutionReviewRecord, db_path: str | Path) -> None:
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        conn.execute(
+            """
+            INSERT INTO execution_reviews (
+                run_id, fund_code, review_stage, order_status, review_time, actual_action,
+                actual_amount, actual_shares, actual_nav, trade_date, confirm_date, next_day_pnl_pct,
+                thesis_verdict, misjudgment_reason, verification_note, synced_transaction, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                record.run_id,
+                record.fund_code,
+                record.review_stage,
+                record.order_status,
+                record.review_time.isoformat(sep=" ", timespec="seconds"),
+                record.actual_action,
+                record.actual_amount,
+                record.actual_shares,
+                record.actual_nav,
+                record.trade_date.isoformat() if record.trade_date else None,
+                record.confirm_date.isoformat() if record.confirm_date else None,
+                record.next_day_pnl_pct,
+                record.thesis_verdict,
+                record.misjudgment_reason,
+                record.verification_note,
+                1 if record.synced_transaction else 0,
+                now,
+                now,
+            ),
+        )
+    finally:
+        _finalize(conn)
 
 
 def load_positions_from_db(db_path: str | Path) -> list[LedgerPosition]:
@@ -360,6 +511,8 @@ def get_db_stats(db_path: str | Path) -> dict[str, int]:
             "positions": int(conn.execute("SELECT COUNT(*) FROM ledger_positions").fetchone()[0]),
             "transactions": int(conn.execute("SELECT COUNT(*) FROM transaction_records").fetchone()[0]),
             "targets": int(conn.execute("SELECT COUNT(*) FROM target_profiles").fetchone()[0]),
+            "execution_runs": int(conn.execute("SELECT COUNT(*) FROM execution_runs").fetchone()[0]),
+            "execution_reviews": int(conn.execute("SELECT COUNT(*) FROM execution_reviews").fetchone()[0]),
         }
     finally:
         conn.close()

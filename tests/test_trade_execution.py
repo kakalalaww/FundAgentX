@@ -8,7 +8,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from fund_agent.models import BroadMarketSnapshot, FundSnapshot, IndexQuote, MarketBreadth, TacticalSignal, ThemeTacticalContext
-from fund_agent.trade_execution import TradeExecutionConfig, run_trade_execution
+from fund_agent.trade_execution import TradeExecutionConfig, persist_trade_execution_result, run_trade_execution
 
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
@@ -87,6 +87,79 @@ class TradeExecutionTest(unittest.TestCase):
         self.assertIn("## 2. 下单清单", result.markdown)
         self.assertIn("## 3. 核心证据链", result.markdown)
         self.assertIn("## 4. 失效条件", result.markdown)
+
+    def test_board_snapshot_reuses_preloaded_fund_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            captured_fund_snapshots: list[FundSnapshot | None] = []
+
+            def _capture_build_snapshot(*args, **kwargs):
+                captured_fund_snapshots.append(kwargs.get("fund_snapshot"))
+                return _build_board_snapshot()
+
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", side_effect=_capture_build_snapshot),
+            ):
+                run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+
+        self.assertTrue(captured_fund_snapshots)
+        self.assertTrue(any(item is not None for item in captured_fund_snapshots))
+
+    def test_result_carries_observability_and_strategy_version(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", return_value=_build_board_snapshot()),
+            ):
+                result = run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+
+        self.assertEqual(result.strategy_version, "fund-workspace-v1")
+        self.assertEqual(result.observability.strategy_version, "fund-workspace-v1")
+        self.assertIn(result.observability.block_stage, {"market_weak", "market_and_theme_weak"})
+        self.assertTrue(result.observability.market_is_weak)
+        self.assertGreaterEqual(result.observability.blocked_action_count, 0)
+
+    def test_persist_trade_execution_result_writes_report_and_observability(self) -> None:
+        report_exists = False
+        observability_exists = False
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", return_value=_build_board_snapshot()),
+            ):
+                result = run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+                persisted = persist_trade_execution_result(result, output_dir=temp_dir)
+                report_exists = Path(persisted.report_path or "").exists()
+                observability_exists = Path(persisted.observability_path or "").exists()
+
+        self.assertIsNotNone(persisted.report_path)
+        self.assertIsNotNone(persisted.observability_path)
+        self.assertTrue(report_exists)
+        self.assertTrue(observability_exists)
 
 
 def _write_minimal_inputs(temp_dir: str) -> tuple[Path, Path]:

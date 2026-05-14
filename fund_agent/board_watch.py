@@ -409,6 +409,7 @@ class EastmoneyBoardClient:
         symbol: str,
         *,
         fund_code: str | None = None,
+        fund_snapshot: FundSnapshot | None = None,
         lookback_days: int = 45,
     ) -> dict[str, Any]:
         board_code, board_name = self.resolve_board(symbol)
@@ -488,18 +489,18 @@ class EastmoneyBoardClient:
         }
 
         if fund_code:
-            fund_snapshot = EastmoneyClient().fetch_snapshot(fund_code)
+            resolved_fund_snapshot = fund_snapshot or EastmoneyClient().fetch_snapshot(fund_code)
             snapshot["fund_snapshot"] = {
-                "fund_code": fund_snapshot.code,
-                "fund_name": fund_snapshot.name,
-                "estimated_change_pct": fund_snapshot.estimated_change_pct,
-                "estimated_nav": fund_snapshot.estimated_nav,
-                "latest_nav": fund_snapshot.latest_nav,
-                "top_holdings_count": len(fund_snapshot.top_holdings),
+                "fund_code": resolved_fund_snapshot.code,
+                "fund_name": resolved_fund_snapshot.name,
+                "estimated_change_pct": resolved_fund_snapshot.estimated_change_pct,
+                "estimated_nav": resolved_fund_snapshot.estimated_nav,
+                "latest_nav": resolved_fund_snapshot.latest_nav,
+                "top_holdings_count": len(resolved_fund_snapshot.top_holdings),
             }
             if constituents:
-                snapshot["fund_link"] = build_fund_board_link(fund_snapshot, constituents)
-            self._attach_tushare_theme_context(snapshot, fund_snapshot, constituents, errors)
+                snapshot["fund_link"] = build_fund_board_link(resolved_fund_snapshot, constituents)
+            self._attach_tushare_theme_context(snapshot, resolved_fund_snapshot, constituents, errors)
         return snapshot
 
     def _attach_tushare_theme_context(

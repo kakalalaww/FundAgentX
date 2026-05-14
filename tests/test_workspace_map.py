@@ -12,6 +12,7 @@ class WorkspaceMapTest(unittest.TestCase):
         self.assertIn("workspace-map", command_names)
         self.assertIn("trade-execution", command_names)
         self.assertIn("doctor", command_names)
+        self.assertIn("execution-review", command_names)
 
         routes = {item["intent"]: item["preferred"] for item in payload["routing_matrix"]}
         self.assertIn("新线程启动与自检", routes)

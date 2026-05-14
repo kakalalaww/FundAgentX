@@ -349,6 +349,28 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 - 关键实时字段缺失且会影响方向判断时自动降级为 `只做计划不执行`
 - 可用 `--simulate-time HH:MM` 做盘中模拟
 - 可用 `--focus-funds 025832,021033` 或 `--focus-boards BK0457` 指定重点对象
+- 每次执行都会产出一份 Markdown 执行记录和一份 observability JSON
+- 可用 `--write-db tmp-review/state.db` 把执行 run 元数据写回 SQLite 状态库
+
+执行落盘示例：
+
+```powershell
+python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast --output-dir reports --write-db tmp-review/state.db
+```
+
+产出物包括：
+
+- `run_id`
+- `reports/trade_execution_*.md`
+- `reports/trade_execution_observability_*.json`
+
+其中 observability 文件会记录：
+
+- 使用了哪些数据源
+- 缺了哪些关键字段
+- 为什么降级
+- 最终阻断阶段 `block_stage`
+- 关键权重和市场指标
 
 ### 6. 主题板块确认
 
@@ -388,6 +410,22 @@ python -m fund_agent ledger-db import-csv --db tmp-review/state.db --ledger data
 python -m fund_agent ledger-db stats --db tmp-review/state.db
 ```
 
+### 11. 执行复盘闭环
+
+先跑尾盘执行，把 run metadata 写回状态库：
+
+```powershell
+python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast --write-db tmp-review/state.db
+```
+
+下单后、确认后、次日验证时，分别用 `execution-review` 追加复盘事件：
+
+```powershell
+python -m fund_agent execution-review --db tmp-review/state.db --run-id tradeexec-20260514-145200 --fund-code 025832 --review-stage placed --order-status placed --actual-action buy --actual-amount 1000 --trade-date 2026-05-14
+python -m fund_agent execution-review --db tmp-review/state.db --run-id tradeexec-20260514-145200 --fund-code 025832 --review-stage confirmed --order-status confirmed --actual-shares 720.15 --actual-nav 1.3886 --confirm-date 2026-05-15 --synced-transaction
+python -m fund_agent execution-review --db tmp-review/state.db --run-id tradeexec-20260514-145200 --fund-code 025832 --review-stage next_day --order-status reviewed --next-day-pnl-pct 1.25 --thesis-verdict mixed --misjudgment-reason \"市场整体仍偏弱，主题承接不够\" --verification-note \"次日验证保留仓位纪律，但不应扩大金额\"
+```
+
 ## 命令矩阵
 
 ### 自检类
@@ -421,6 +459,7 @@ python -m fund_agent ledger-db stats --db tmp-review/state.db
 - `python -m fund_agent transactions template`
 - `python -m fund_agent state rebuild`
 - `python -m fund_agent ledger-db ...`
+- `python -m fund_agent execution-review`
 - `python -m fund_agent ocr-normalize`
 
 ## 私有 Tushare 初始化

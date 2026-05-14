@@ -12,6 +12,7 @@ from urllib3.util.retry import Retry
 
 from .config import load_settings
 from .models import BroadMarketSnapshot, IndexQuote, MarketBreadth, TacticalSignal, ThemeTacticalContext
+from .strategy import load_strategy_profile
 from .theme_registry import DEFAULT_THEME_REGISTRY, ThemeRegistryEntry
 from .tushare_init import init_tushare_pro
 from .tushare_private import has_tushare_credentials
@@ -53,6 +54,7 @@ DEFAULT_TENCENT_RANK_URL = "https://proxy.finance.qq.com/cgi/cgi-bin/rank/hs/get
 class BroadMarketClient:
     def __init__(self, settings: dict[str, Any] | None = None) -> None:
         resolved = settings or load_settings()
+        self.strategy_profile = load_strategy_profile(resolved)
         market_settings = resolved.get("market_snapshot", {}) if isinstance(resolved, dict) else {}
         self.timeout = int(market_settings.get("request_timeout_seconds", 15))
         self.page_size = int(market_settings.get("breadth_page_size", 200))
@@ -64,10 +66,22 @@ class BroadMarketClient:
         self.tencent_page_size = min(200, max(1, int(market_settings.get("tencent_page_size", 200))))
         self.tencent_pause_seconds = int(market_settings.get("tencent_request_pause_ms", 0)) / 1000.0
         self.tencent_rank_url = str(market_settings.get("tencent_rank_url", DEFAULT_TENCENT_RANK_URL))
+        self.snapshot_cache_ttl_seconds = max(0, int(market_settings.get("snapshot_cache_ttl_seconds", 30)))
+        self.breadth_cache_ttl_seconds = max(0, int(market_settings.get("breadth_cache_ttl_seconds", 20)))
         self.index_defs = dict(DEFAULT_INDEX_DEFS)
         self.tencent_index_defs = dict(DEFAULT_TENCENT_INDEX_DEFS)
+        self._snapshot_cached_at: datetime | None = None
+        self._snapshot_cached_value: BroadMarketSnapshot | None = None
+        self._breadth_cached_at: datetime | None = None
+        self._breadth_cached_value: MarketBreadth | None = None
+        self._sessions: dict[str, requests.Session] = {}
 
     def fetch_snapshot(self) -> BroadMarketSnapshot:
+        now = datetime.now()
+        if self.snapshot_cache_ttl_seconds > 0 and self._snapshot_cached_value is not None and self._snapshot_cached_at is not None:
+            if (now - self._snapshot_cached_at).total_seconds() <= self.snapshot_cache_ttl_seconds:
+                return self._snapshot_cached_value
+
         warnings: list[str] = []
         indices, index_warnings = self.fetch_index_quotes()
         warnings.extend(index_warnings)
@@ -100,8 +114,8 @@ class BroadMarketClient:
         if total_amount_yuan is not None and avg_5d_amount_yuan not in (None, 0.0):
             amount_vs_5d_pct = (total_amount_yuan / avg_5d_amount_yuan - 1.0) * 100.0
 
-        return BroadMarketSnapshot(
-            generated_at=datetime.now(),
+        snapshot = BroadMarketSnapshot(
+            generated_at=now,
             indices=indices,
             breadth=breadth,
             total_amount_yuan=total_amount_yuan,
@@ -112,6 +126,10 @@ class BroadMarketClient:
             theme_contexts=theme_contexts,
             warnings=tuple(warnings),
         )
+        if self.snapshot_cache_ttl_seconds > 0:
+            self._snapshot_cached_at = now
+            self._snapshot_cached_value = snapshot
+        return snapshot
 
     def fetch_tactical_signals(self) -> tuple[TacticalSignal | None, dict[str, ThemeTacticalContext], list[str]]:
         pro = init_tushare_pro()
@@ -181,12 +199,17 @@ class BroadMarketClient:
         return quotes, warnings
 
     def fetch_market_breadth(self) -> MarketBreadth:
+        now = datetime.now()
+        if self.breadth_cache_ttl_seconds > 0 and self._breadth_cached_value is not None and self._breadth_cached_at is not None:
+            if (now - self._breadth_cached_at).total_seconds() <= self.breadth_cache_ttl_seconds:
+                return self._breadth_cached_value
+
         try:
-            return self.fetch_market_breadth_from_eastmoney()
+            breadth = self.fetch_market_breadth_from_eastmoney()
         except Exception as primary_exc:
             try:
                 breadth = self.fetch_market_breadth_from_tencent()
-                return replace(
+                breadth = replace(
                     breadth,
                     warnings=breadth.warnings
                     + (
@@ -202,6 +225,11 @@ class BroadMarketClient:
                     "fallback=tencent_rank_paged:"
                     f"{_compact_error(fallback_exc)}"
                 ) from fallback_exc
+
+        if self.breadth_cache_ttl_seconds > 0:
+            self._breadth_cached_at = now
+            self._breadth_cached_value = breadth
+        return breadth
 
     def fetch_market_breadth_from_eastmoney(self) -> MarketBreadth:
         params = {
@@ -220,9 +248,12 @@ class BroadMarketClient:
         total = int(data.get("total", 0) or 0)
         diff = list(data.get("diff", []) or [])
         all_rows = diff[:]
+        seen_codes = {str(item.get("f12", "") or "") for item in all_rows if str(item.get("f12", "") or "")}
 
         page_count = max(1, math.ceil(total / self.page_size)) if total else 1
         for pn in range(2, page_count + 1):
+            if total and len(seen_codes) >= total:
+                break
             page_payload, preferred_host = self._request_json(
                 (preferred_host,) + tuple(host for host in self.breadth_hosts if host != preferred_host),
                 params={**params, "pn": str(pn)},
@@ -231,6 +262,10 @@ class BroadMarketClient:
             if not page_rows:
                 break
             all_rows.extend(page_rows)
+            for row in page_rows:
+                code = str(row.get("f12", "") or "")
+                if code:
+                    seen_codes.add(code)
             if self.pause_seconds > 0:
                 time.sleep(self.pause_seconds)
 
@@ -282,15 +317,22 @@ class BroadMarketClient:
         first_page = self._request_tencent_rank_page(offset=0)
         total = int(_safe_float(first_page.get("total")) or 0)
         all_rows = list(first_page.get("rank_list", []) or [])
+        seen_codes = {str(item.get("code", "") or "").lower() for item in all_rows if str(item.get("code", "") or "")}
 
         page_count = max(1, math.ceil(total / self.tencent_page_size)) if total else 1
         for page_index in range(1, page_count):
+            if total and len(seen_codes) >= total:
+                break
             offset = page_index * self.tencent_page_size
             page = self._request_tencent_rank_page(offset=offset)
             page_rows = list(page.get("rank_list", []) or [])
             if not page_rows:
                 break
             all_rows.extend(page_rows)
+            for row in page_rows:
+                code = str(row.get("code", "") or "").lower()
+                if code:
+                    seen_codes.add(code)
             if self.tencent_pause_seconds > 0:
                 time.sleep(self.tencent_pause_seconds)
 
@@ -370,9 +412,9 @@ class BroadMarketClient:
         params: dict[str, str],
     ) -> tuple[dict[str, Any], str]:
         errors: list[str] = []
+        session = self._get_session("https://quote.eastmoney.com/")
         for host in hosts:
             for attempt in range(1, self.per_host_retries + 1):
-                session = self._new_session()
                 try:
                     response = session.get(host, params=params, timeout=self.timeout)
                     response.raise_for_status()
@@ -413,7 +455,7 @@ class BroadMarketClient:
         )
 
     def _request_tencent_rank_page(self, *, offset: int) -> dict[str, Any]:
-        session = self._new_session(referer="https://gu.qq.com/")
+        session = self._get_session("https://gu.qq.com/")
         response = session.get(
             self.tencent_rank_url,
             params={
@@ -434,7 +476,7 @@ class BroadMarketClient:
         return data
 
     def _request_tencent_quote_fields(self, symbol: str) -> list[str]:
-        session = self._new_session(referer="https://gu.qq.com/")
+        session = self._get_session("https://gu.qq.com/")
         response = session.get(f"https://qt.gtimg.cn/q={symbol}", timeout=self.timeout)
         response.raise_for_status()
         response.encoding = "gbk"
@@ -446,6 +488,14 @@ class BroadMarketClient:
         if len(fields) < 44:
             raise RuntimeError(f"tencent quote payload too short for {symbol}: fields={len(fields)}")
         return fields
+
+    def _get_session(self, referer: str) -> requests.Session:
+        cached = self._sessions.get(referer)
+        if cached is not None:
+            return cached
+        created = self._new_session(referer=referer)
+        self._sessions[referer] = created
+        return created
 
     def _new_session(self, *, referer: str = "https://quote.eastmoney.com/") -> requests.Session:
         session = requests.Session()
@@ -527,8 +577,7 @@ class BroadMarketClient:
             return None
         return sum(values) / len(values)
 
-    @staticmethod
-    def _build_market_flow_signal(df: Any) -> TacticalSignal | None:
+    def _build_market_flow_signal(self, df: Any) -> TacticalSignal | None:
         if df is None or df.empty:
             return None
         row = df.iloc[0]
@@ -538,9 +587,9 @@ class BroadMarketClient:
         buy_lg_amount = _safe_float(row.get("buy_lg_amount"))
         signal = "neutral"
         if net_amount is not None:
-            if net_amount <= -5e10:
+            if net_amount <= self.strategy_profile.market_flow_risk_off_yuan:
                 signal = "risk_off"
-            elif net_amount >= 5e10:
+            elif net_amount >= self.strategy_profile.market_flow_risk_on_yuan:
                 signal = "risk_on"
         summary = (
             f"大盘主力净流入 {_fmt_yi(net_amount)}，净占比 {_fmt_pct(net_rate)}，"
@@ -565,8 +614,7 @@ class BroadMarketClient:
             },
         )
 
-    @staticmethod
-    def _build_hsgt_signal(df: Any) -> TacticalSignal | None:
+    def _build_hsgt_signal(self, df: Any) -> TacticalSignal | None:
         if df is None or df.empty:
             return None
         row = df.iloc[0]
@@ -574,9 +622,9 @@ class BroadMarketClient:
         south_money = _safe_float(row.get("south_money"))
         signal = "neutral"
         if north_money is not None:
-            if north_money <= -50:
+            if north_money <= self.strategy_profile.northbound_risk_off_yi:
                 signal = "risk_off"
-            elif north_money >= 50:
+            elif north_money >= self.strategy_profile.northbound_risk_on_yi:
                 signal = "risk_on"
         return TacticalSignal(
             name="northbound_moneyflow_hsgt",

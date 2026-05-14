@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 from datetime import date
+from datetime import datetime
 from pathlib import Path
 
 import requests
@@ -19,11 +20,14 @@ from .ledger_db import (
     import_targets_to_db,
     import_transactions_to_db,
     init_ledger_db,
+    insert_execution_review,
     load_positions_from_db,
+    upsert_execution_run,
 )
 from .market_snapshot import BroadMarketClient, format_market_snapshot, market_snapshot_to_dict
 from .market_state import write_market_state
 from .models import MarketState
+from .models import ExecutionReviewRecord
 from .ocr_import import import_ocr_draft_csv, write_ocr_normalized_ledger
 from .planning import build_rebalance_plan
 from .portfolio_workflow import (
@@ -31,6 +35,7 @@ from .portfolio_workflow import (
     build_portfolio_report,
     build_portfolio_state_from_inputs,
     load_portfolio_positions,
+    prepare_analysis_context,
 )
 from .reporting import write_advisor_report, write_briefing_report, write_markdown_report, write_rebalance_report
 from .session_run import run_session
@@ -40,7 +45,13 @@ from .targets import (
     validate_target_profiles,
     write_target_profiles,
 )
-from .trade_execution import TradeExecutionConfig, resolve_default_input_path, run_trade_execution
+from .trade_execution import (
+    TradeExecutionConfig,
+    build_execution_run_record,
+    persist_trade_execution_result,
+    resolve_default_input_path,
+    run_trade_execution,
+)
 from .transactions import write_transactions_template
 from .tushare_private import check_tushare_connection
 from .tushare_probe import format_tushare_probe_report, run_tushare_capability_probe
@@ -110,6 +121,8 @@ def build_parser() -> argparse.ArgumentParser:
     trade_execution.add_argument("--simulate-time", help="simulate current Asia/Shanghai time like 14:52")
     trade_execution.add_argument("--focus-funds", help="comma-separated focus fund codes")
     trade_execution.add_argument("--focus-boards", help="comma-separated focus board codes")
+    trade_execution.add_argument("--output-dir", default="reports", help="report output directory")
+    trade_execution.add_argument("--write-db", help="optional sqlite db path to persist execution run metadata")
 
     fund = subparsers.add_parser("fund", help="inspect a single fund snapshot")
     fund.add_argument("--code", required=True, help="6-digit fund code")
@@ -185,6 +198,25 @@ def build_parser() -> argparse.ArgumentParser:
     state_rebuild.add_argument("--targets", help="path to target profiles csv")
     state_rebuild.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
     state_rebuild.add_argument("--json", action="store_true", help="print JSON instead of text")
+
+    execution_review = subparsers.add_parser("execution-review", help="record execution outcome and next-day review")
+    execution_review.add_argument("--db", required=True, help="path to sqlite db file")
+    execution_review.add_argument("--run-id", required=True, help="trade execution run id")
+    execution_review.add_argument("--fund-code", required=True, help="6-digit fund code")
+    execution_review.add_argument("--review-stage", choices=("placed", "confirmed", "next_day"), required=True)
+    execution_review.add_argument("--order-status", choices=("planned", "placed", "confirmed", "canceled", "reviewed"), required=True)
+    execution_review.add_argument("--review-time", help="review timestamp like 2026-05-14 15:02:00")
+    execution_review.add_argument("--actual-action", default="", help="actual action such as buy/sell/hold")
+    execution_review.add_argument("--actual-amount", type=float, help="actual amount")
+    execution_review.add_argument("--actual-shares", type=float, help="actual shares")
+    execution_review.add_argument("--actual-nav", type=float, help="actual nav")
+    execution_review.add_argument("--trade-date", help="actual trade date YYYY-MM-DD")
+    execution_review.add_argument("--confirm-date", help="actual confirm date YYYY-MM-DD")
+    execution_review.add_argument("--next-day-pnl-pct", type=float, help="next day pnl percent in raw percent units")
+    execution_review.add_argument("--thesis-verdict", default="", help="thesis verdict such as valid/invalid/mixed")
+    execution_review.add_argument("--misjudgment-reason", default="", help="why the original call was wrong or incomplete")
+    execution_review.add_argument("--verification-note", default="", help="review note")
+    execution_review.add_argument("--synced-transaction", action="store_true", help="mark whether transaction csv/db has been synced")
 
     market = subparsers.add_parser("market-state", help="manage market-state input")
     market_sub = market.add_subparsers(dest="market_command", required=True)
@@ -291,34 +323,41 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         return 0
 
     if args.command == "rebalance":
-        state, _, _, _ = build_portfolio_state_from_inputs(
-            ledger_path=args.ledger,
+        ledger_path = args.ledger or (None if args.db else resolve_default_input_path("ledger"))
+        targets_path = args.targets or resolve_default_input_path("targets")
+        state, snapshots, _, _, _, resolved_targets = prepare_analysis_context(
+            ledger_path=ledger_path,
             db_path=args.db,
-            targets_path=args.targets,
+            targets_path=targets_path,
             target_style=args.target_style,
+            analysis_mode=analysis_mode,
+            include_market_snapshot=False,
         )
-        client = EastmoneyClient()
-        snapshots = client.fetch_snapshots([item.fund_code for item in state.positions], fast=analysis_mode == "fast")
         report = build_portfolio_report(positions=state.positions, portfolio_source_path=state.source_path, snapshots=snapshots)
         plan = build_rebalance_plan(report, new_cash=args.new_cash, allow_sell=args.allow_sell, min_trade=args.min_trade)
         report_path = write_rebalance_report(plan, args.output_dir)
         print(f"report: {report_path}")
         print(f"analysis_mode: {analysis_mode}")
+        print(f"portfolio_source: {state.source_path}")
+        if resolved_targets:
+            print(f"targets_source: {resolved_targets}")
         for line in plan.summary:
             print(f"- {line}")
         return 0
 
     if args.command == "briefing":
-        state, _, _, _ = build_portfolio_state_from_inputs(
-            ledger_path=args.ledger,
+        ledger_path = args.ledger or (None if args.db else resolve_default_input_path("ledger"))
+        targets_path = args.targets or resolve_default_input_path("targets")
+        state, snapshots, market_snapshot, _, _, resolved_targets = prepare_analysis_context(
+            ledger_path=ledger_path,
             db_path=args.db,
             transactions_path=args.transactions,
-            targets_path=args.targets,
+            targets_path=targets_path,
             target_style=args.target_style,
+            analysis_mode=analysis_mode,
+            include_market_snapshot=True,
         )
-        client = EastmoneyClient()
-        snapshots = client.fetch_snapshots([item.fund_code for item in state.positions], fast=analysis_mode == "fast")
-        market_snapshot = BroadMarketClient().fetch_snapshot()
+        assert market_snapshot is not None
         markdown = render_daily_briefing(
             state.positions,
             snapshots,
@@ -328,25 +367,49 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         report_path = write_briefing_report(markdown, args.output_dir)
         print(f"report: {report_path}")
         print(f"analysis_mode: {analysis_mode}")
+        print(f"portfolio_source: {state.source_path}")
+        if resolved_targets:
+            print(f"targets_source: {resolved_targets}")
         print(f"funds: {len(snapshots)}")
         return 0
 
     if args.command == "advisor":
-        report = build_advisor_report(
-            ledger_path=args.ledger,
+        ledger_path = args.ledger or (None if args.db else resolve_default_input_path("ledger"))
+        pending_orders_path = args.pending_orders or resolve_default_input_path("pending_orders")
+        targets_path = args.targets or resolve_default_input_path("targets")
+        state, snapshots, market_snapshot, resolved_pending_orders, resolved_transactions, resolved_targets = prepare_analysis_context(
+            ledger_path=ledger_path,
             db_path=args.db,
-            pending_orders_path=args.pending_orders,
+            pending_orders_path=pending_orders_path,
             transactions_path=args.transactions,
-            targets_path=args.targets,
+            targets_path=targets_path,
+            target_style=args.target_style,
+            analysis_mode=analysis_mode,
+            include_market_snapshot=True,
+        )
+        report = build_advisor_report(
+            ledger_path=ledger_path,
+            db_path=args.db,
+            pending_orders_path=resolved_pending_orders,
+            transactions_path=resolved_transactions,
+            targets_path=resolved_targets,
             market_state_path=args.market_state,
             target_style=args.target_style,
             min_trade=args.min_trade,
             allow_sell=args.allow_sell,
             analysis_mode=analysis_mode,
+            preloaded_state=state,
+            preloaded_snapshots=snapshots,
+            preloaded_market_snapshot=market_snapshot,
         )
         report_path = write_advisor_report(report, args.output_dir)
         print(f"report: {report_path}")
         print(f"analysis_mode: {analysis_mode}")
+        print(f"portfolio_source: {state.source_path}")
+        if resolved_pending_orders:
+            print(f"pending_orders_source: {resolved_pending_orders}")
+        if resolved_targets:
+            print(f"targets_source: {resolved_targets}")
         print(f"confirmed_total_value: {report.confirmed_report.total_value:.2f}")
         print(f"expected_total_value: {report.expected_report.total_value:.2f}")
         print(f"pending_buy_total: {report.pending_buy_total:.2f}")
@@ -364,7 +427,7 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         return 0
 
     if args.command == "trade-execution":
-        ledger_path = args.ledger or resolve_default_input_path("ledger")
+        ledger_path = args.ledger or (None if args.db else resolve_default_input_path("ledger"))
         pending_orders_path = args.pending_orders or resolve_default_input_path("pending_orders")
         targets_path = args.targets or resolve_default_input_path("targets")
         result = run_trade_execution(
@@ -384,6 +447,22 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 simulate_time=args.simulate_time,
             )
         )
+        result = persist_trade_execution_result(result, output_dir=args.output_dir)
+        if args.write_db:
+            upsert_execution_run(build_execution_run_record(result), args.write_db)
+        if ledger_path:
+            print(f"portfolio_source: {Path(ledger_path).resolve()}")
+        if pending_orders_path:
+            print(f"pending_orders_source: {Path(pending_orders_path).resolve()}")
+        if targets_path:
+            print(f"targets_source: {Path(targets_path).resolve()}")
+        print(f"run_id: {result.run_id}")
+        print(f"strategy_version: {result.strategy_version}")
+        if result.report_path:
+            print(f"report: {result.report_path}")
+        if result.observability_path:
+            print(f"observability: {result.observability_path}")
+        print(f"block_stage: {result.observability.block_stage}")
         print(result.markdown)
         return 0
 
@@ -536,6 +615,35 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 print(f"warnings: {len(state.warnings)}")
             return 0
 
+    if args.command == "execution-review":
+        review_time = datetime.fromisoformat(args.review_time) if args.review_time else datetime.now()
+        trade_date = date.fromisoformat(args.trade_date) if args.trade_date else None
+        confirm_date = date.fromisoformat(args.confirm_date) if args.confirm_date else None
+        record = ExecutionReviewRecord(
+            run_id=args.run_id,
+            fund_code="".join(ch for ch in args.fund_code if ch.isdigit()).zfill(6),
+            review_stage=args.review_stage,
+            order_status=args.order_status,
+            review_time=review_time,
+            actual_action=args.actual_action,
+            actual_amount=args.actual_amount,
+            actual_shares=args.actual_shares,
+            actual_nav=args.actual_nav,
+            trade_date=trade_date,
+            confirm_date=confirm_date,
+            next_day_pnl_pct=args.next_day_pnl_pct,
+            thesis_verdict=args.thesis_verdict,
+            misjudgment_reason=args.misjudgment_reason,
+            verification_note=args.verification_note,
+            synced_transaction=args.synced_transaction,
+        )
+        insert_execution_review(record, args.db)
+        print(f"execution_review_written: {Path(args.db).resolve()}")
+        print(f"run_id: {args.run_id}")
+        print(f"fund_code: {record.fund_code}")
+        print(f"review_stage: {record.review_stage}")
+        return 0
+
     if args.command == "market-state":
         if args.market_command == "write-sample":
             path = write_market_state(
@@ -564,13 +672,16 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
 
     if args.command == "session":
         if args.session_command == "run":
+            ledger_path = args.ledger or (None if args.db else resolve_default_input_path("ledger"))
+            pending_orders_path = args.pending_orders or resolve_default_input_path("pending_orders")
+            targets_path = args.targets or resolve_default_input_path("targets")
             artifacts = run_session(
                 output_dir=args.output_dir,
-                ledger_path=args.ledger,
+                ledger_path=ledger_path,
                 db_path=args.db,
-                pending_orders_path=args.pending_orders,
+                pending_orders_path=pending_orders_path,
                 transactions_path=args.transactions,
-                targets_path=args.targets,
+                targets_path=targets_path,
                 market_state_path=args.market_state,
                 target_style=args.target_style,
                 mode=args.mode,
@@ -581,6 +692,12 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 min_trade=args.min_trade,
                 analysis_mode=analysis_mode,
             )
+            if ledger_path:
+                print(f"portfolio_source: {Path(ledger_path).resolve()}")
+            if pending_orders_path:
+                print(f"pending_orders_source: {Path(pending_orders_path).resolve()}")
+            if targets_path:
+                print(f"targets_source: {Path(targets_path).resolve()}")
             print(json.dumps(artifacts.__dict__, ensure_ascii=False, indent=2))
             return 0
 

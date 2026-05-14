@@ -142,6 +142,13 @@ COMMAND_CATALOG: tuple[dict[str, str], ...] = (
         "purpose": "生成交易流水模板",
     },
     {
+        "name": "execution-review",
+        "category": "state",
+        "entrypoint": "python -m fund_agent execution-review --db <path> --run-id <id> --fund-code <code> --review-stage next_day --order-status reviewed",
+        "script": "",
+        "purpose": "记录执行结果、确认结果、次日验证和误判原因",
+    },
+    {
         "name": "state rebuild",
         "category": "state",
         "entrypoint": "python -m fund_agent state rebuild --ledger <path> --targets <path> --json",
@@ -237,6 +244,7 @@ NO_IMPROVISE_RULES: tuple[str, ...] = (
     "probe-only 的 Tushare 端点不能充当当日执行硬开关，除非已经明确接入主链路。",
     "本地账本、待确认订单、目标仓位是唯一真实持仓来源，外部数据只能增强，不能覆盖真实仓位输入。",
     "当关键实时字段缺失会影响方向判断时，默认降级为只做计划不执行。",
+    "trade-execution 产出的 run_id、执行报告和 observability 文件要保留，并用 execution-review 回写确认和次日验证。",
 )
 
 PERFORMANCE_PRIORITIES: tuple[str, ...] = (
