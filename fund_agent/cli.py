@@ -21,6 +21,7 @@ from .ledger_db import (
     init_ledger_db,
     load_positions_from_db,
 )
+from .market_snapshot import BroadMarketClient, format_market_snapshot, market_snapshot_to_dict
 from .market_state import write_market_state
 from .models import MarketState
 from .ocr_import import import_ocr_draft_csv, write_ocr_normalized_ledger
@@ -39,8 +40,11 @@ from .targets import (
     validate_target_profiles,
     write_target_profiles,
 )
+from .trade_execution import TradeExecutionConfig, resolve_default_input_path, run_trade_execution
 from .transactions import write_transactions_template
 from .tushare_private import check_tushare_connection
+from .tushare_probe import format_tushare_probe_report, run_tushare_capability_probe
+from .workspace_map import build_workspace_map, format_workspace_map_text
 from .xalpha_bridge import detect_xalpha
 
 
@@ -56,6 +60,9 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = subparsers.add_parser("doctor", help="check runtime, skills, and optional integrations")
     doctor.add_argument("--live", action="store_true", help="perform live network checks")
     doctor.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
+
+    workspace_map = subparsers.add_parser("workspace-map", help="print the canonical workspace tool/data routing map")
+    workspace_map.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
 
     validate = subparsers.add_parser("validate-ledger", help="validate a holdings ledger")
     validate.add_argument("--ledger", required=True, help="path to holdings csv")
@@ -90,6 +97,20 @@ def build_parser() -> argparse.ArgumentParser:
     advisor.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
     advisor.add_argument("--output-dir", default="reports", help="report output directory")
 
+    trade_execution = subparsers.add_parser("trade-execution", help="generate strict tail-close execution instructions")
+    _add_portfolio_source_args(trade_execution)
+    _add_analysis_mode_arg(trade_execution)
+    trade_execution.add_argument("--pending-orders", help="path to pending orders csv")
+    trade_execution.add_argument("--targets", help="path to target profiles csv")
+    trade_execution.add_argument("--transactions", help="path to transaction csv")
+    trade_execution.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    trade_execution.add_argument("--new-cash", type=float, default=2000.0, help="max new cash for this execution pass")
+    trade_execution.add_argument("--allow-sell", action="store_true", help="allow sell recommendations")
+    trade_execution.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
+    trade_execution.add_argument("--simulate-time", help="simulate current Asia/Shanghai time like 14:52")
+    trade_execution.add_argument("--focus-funds", help="comma-separated focus fund codes")
+    trade_execution.add_argument("--focus-boards", help="comma-separated focus board codes")
+
     fund = subparsers.add_parser("fund", help="inspect a single fund snapshot")
     fund.add_argument("--code", required=True, help="6-digit fund code")
 
@@ -103,6 +124,9 @@ def build_parser() -> argparse.ArgumentParser:
     tushare_check.add_argument("--index-limit", type=int, default=5, help="row count for index_basic sample")
     tushare_check.add_argument("--bar-limit", type=int, default=3, help="row count for pro_bar sample")
     tushare_check.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
+
+    tushare_probe = subparsers.add_parser("tushare-probe", help="probe practical Tushare capability coverage")
+    tushare_probe.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
 
     ledger_db = subparsers.add_parser("ledger-db", help="manage sqlite ledger workflow")
     ledger_db_sub = ledger_db.add_subparsers(dest="db_command", required=True)
@@ -166,6 +190,8 @@ def build_parser() -> argparse.ArgumentParser:
     market_sub = market.add_subparsers(dest="market_command", required=True)
     market_write = market_sub.add_parser("write-sample", help="write a sample market-state json")
     market_write.add_argument("--output", required=True, help="target json path")
+    market_fetch = market_sub.add_parser("fetch", help="fetch a live broad market snapshot")
+    market_fetch.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
 
     session = subparsers.add_parser("session", help="run a shared-snapshot multi-report session")
     session_sub = session.add_subparsers(dest="session_command", required=True)
@@ -202,6 +228,12 @@ def _add_portfolio_source_args(parser: argparse.ArgumentParser) -> None:
 
 def _add_analysis_mode_arg(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--fast", action="store_true", help="skip slower lower-value analysis such as top-holdings overlap")
+
+
+def _parse_csv_values(raw: str | None) -> tuple[str, ...]:
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
 
 
 def _resolve_positions_and_source(args: argparse.Namespace) -> tuple[list, str]:
@@ -245,6 +277,11 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else format_doctor_text(result))
         return 0
 
+    if args.command == "workspace-map":
+        result = build_workspace_map()
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else format_workspace_map_text(result))
+        return 0
+
     if args.command == "validate-ledger":
         positions = load_ledger(args.ledger)
         print(f"ledger: {Path(args.ledger).resolve()}")
@@ -281,7 +318,13 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
         )
         client = EastmoneyClient()
         snapshots = client.fetch_snapshots([item.fund_code for item in state.positions], fast=analysis_mode == "fast")
-        markdown = render_daily_briefing(state.positions, snapshots, source_name="东方财富 fundgz / pingzhongdata / fundf10")
+        market_snapshot = BroadMarketClient().fetch_snapshot()
+        markdown = render_daily_briefing(
+            state.positions,
+            snapshots,
+            source_name="东方财富 fundgz / pingzhongdata / fundf10",
+            market_snapshot=market_snapshot,
+        )
         report_path = write_briefing_report(markdown, args.output_dir)
         print(f"report: {report_path}")
         print(f"analysis_mode: {analysis_mode}")
@@ -318,6 +361,30 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             print("warnings:")
             for item in report.warnings:
                 print(f"- {item}")
+        return 0
+
+    if args.command == "trade-execution":
+        ledger_path = args.ledger or resolve_default_input_path("ledger")
+        pending_orders_path = args.pending_orders or resolve_default_input_path("pending_orders")
+        targets_path = args.targets or resolve_default_input_path("targets")
+        result = run_trade_execution(
+            TradeExecutionConfig(
+                ledger_path=ledger_path,
+                db_path=args.db,
+                pending_orders_path=pending_orders_path,
+                targets_path=targets_path,
+                transactions_path=args.transactions,
+                target_style=args.target_style,
+                analysis_mode=analysis_mode,
+                new_cash=args.new_cash,
+                min_trade=args.min_trade,
+                allow_sell=args.allow_sell,
+                focus_funds=_parse_csv_values(args.focus_funds),
+                focus_boards=_parse_csv_values(args.focus_boards),
+                simulate_time=args.simulate_time,
+            )
+        )
+        print(result.markdown)
         return 0
 
     if args.command == "fund":
@@ -358,6 +425,11 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             print(f"pro_bar_ts_code: {result['pro_bar_ts_code']}")
             print(f"pro_bar_rows: {result['pro_bar_rows']}")
         return 0 if result["ok"] else 3
+
+    if args.command == "tushare-probe":
+        result = run_tushare_capability_probe()
+        print(json.dumps(result, ensure_ascii=False, indent=2) if args.json else format_tushare_probe_report(result))
+        return 0 if result.get("failed_count", 0) == 0 else 3
 
     if args.command == "ledger-db":
         if args.db_command == "init":
@@ -481,6 +553,13 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 ),
             )
             print(f"output: {path.resolve()}")
+            return 0
+        if args.market_command == "fetch":
+            snapshot = BroadMarketClient().fetch_snapshot()
+            if args.json:
+                print(json.dumps(market_snapshot_to_dict(snapshot), ensure_ascii=False, indent=2))
+            else:
+                print(format_market_snapshot(snapshot))
             return 0
 
     if args.command == "session":

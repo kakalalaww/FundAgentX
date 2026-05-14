@@ -36,7 +36,7 @@ When reviewing this user's portfolio:
 ## Active Thresholds
 
 - Single-fund concentration warning threshold: `40%`
-- Top-3 combined concentration warning threshold: `85%`
+- Top-3 combined concentration warning threshold: `90%`
 - Single category concentration warning threshold: `85%`
 
 ## Instrument-specific Execution Rules
@@ -65,6 +65,13 @@ When reviewing this user's portfolio:
 - If a data connector is configured later, use it to improve fund, index, holdings, and market-context analysis.
 - Use the workspace-local skill tree under `skills/`.
 - Do not rely on or mutate global finance-related skill state for this workspace.
+
+## New-thread Startup Rule
+
+- Any new thread in this workspace must first self-orient by reading [WORKSPACE_MAP.md](/D:/fund-workspace/WORKSPACE_MAP.md) or running `python -m fund_agent workspace-map --json`.
+- Then run `python -m fund_agent doctor --json` before improvising a tool chain.
+- For same-day tail-close execution, prefer the unified entrypoint `python -m fund_agent trade-execution ...`.
+- Do not treat probe-only Tushare endpoints as if they are already part of the trading decision gate.
 
 ## Current Strategic Interpretation
 

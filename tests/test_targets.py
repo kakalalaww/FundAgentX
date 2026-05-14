@@ -27,6 +27,7 @@ class TargetsWorkflowTest(unittest.TestCase):
 
         self.assertEqual(len(loaded), 2)
         self.assertFalse(warnings)
+        self.assertEqual(loaded[0].theme, "纳斯达克100")
 
 
 if __name__ == "__main__":

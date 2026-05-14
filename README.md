@@ -1,25 +1,115 @@
-# Fund Agent MVP
+# Fund Agent Workspace
 
-本项目是一个本地优先的基金投资分析 Agent 基座，目标不是硬爬支付宝，而是把真正稳定、可复用的部分先做实：
+本项目不是通用“基金百科”，而是一个围绕 `D:\fund-workspace` 当前真实工作流构建的本地优先基金分析与交易执行基座。
 
-- 本地账本：记录你的真实持仓、份额、成本和平台
-- 公共数据：抓取基金估值、净值、基金经理、规模、重仓股
-- 组合诊断：看收益、集中度、风格暴露和重仓股重叠
-- 报告输出：生成可归档的 Markdown 报告
+它当前服务的目标很明确：
 
-## 设计原则
+- 用本地账本维护真实持仓、待确认订单、目标仓位和交易流水
+- 用公共数据源稳定抓基金估值、净值、经理、规模和重仓股
+- 用公共市场数据和私有 Tushare 补大盘、广度、主题板块和资金强弱
+- 产出可执行的组合诊断、简报、再平衡建议和尾盘执行指令
+- 把“新线程先做什么、优先走什么链路、哪些能力只是已探测”固定下来，避免每次重新即兴发挥
 
-- 不依赖支付宝私有接口
-- 先做本地账本，再决定是否补 OCR/自动同步
-- 盘中估值只作参考，最终净值以收盘后更新为准
-- 第一版用轻依赖，后续再决定是否接 `xalpha`
+## 当前定位
 
-## 环境
+这个仓库当前不是：
+
+- 支付宝私有接口爬虫
+- 券商 Cookie 自动交易器
+- 全量量化回测平台
+- 什么都能做的泛金融智能体
+
+这个仓库当前是：
+
+- 本地真实输入驱动的基金分析工作区
+- 尾盘执行和盘中观察有统一入口的实用工具箱
+- 可以持续扩展但必须保持路由清晰的数据链路系统
+
+## 先看这个
+
+新线程或第一次进入工作区时，先跑：
+
+```powershell
+python -m fund_agent workspace-map --json
+python -m fund_agent doctor --json
+```
+
+如果目标是同日尾盘执行，不要先手工拼 `briefing + theme-board + 主观综合`，直接走：
+
+```powershell
+python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast
+```
+
+工作区固定能力地图见 [WORKSPACE_MAP.md](/D:/fund-workspace/WORKSPACE_MAP.md)。
+
+## 项目现状概览
+
+当前已经稳定落地的主能力：
+
+- 本地账本校验与组合状态重建
+- 基金估值、净值、经理、规模、重仓股抓取
+- 组合诊断、集中度和重仓重叠分析
+- 目标仓位生成、校验和再平衡规划
+- 每日/盘中简报
+- 已确认持仓 + 待确认订单 + 预期结构的一体化顾问总览
+- 主题板块量能、广度、ETF代理、代表股确认
+- 大盘指数、成交额、全市场广度抓取与回退
+- 私有 Tushare 市场资金/北向/主题资金增强
+- 严格尾盘执行统一入口
+
+当前还没有正式进入主链路，但已经具备探测或后续扩展价值的能力：
+
+- `moneyflow_dc`
+- `fund_share`
+- `ths_member`
+- `ths_index`
+- `top_inst`
+- `cyq_perf`
+- `cyq_chips`
+- `stk_holdernumber`
+- `top10_holders`
+- `xalpha` 深度交易流水/回测增强
+
+## 目录结构
+
+核心目录：
+
+- [fund_agent](/D:/fund-workspace/fund_agent)
+  核心代码，CLI、数据抓取、状态管理、决策和报告都在这里
+- [scripts](/D:/fund-workspace/scripts)
+  PowerShell 入口脚本，适合日常直接调用
+- [data](/D:/fund-workspace/data)
+  本地持仓和待确认订单输入
+- [tmp-review](/D:/fund-workspace/tmp-review)
+  目标仓位、状态库和临时分析输出
+- [skills](/D:/fund-workspace/skills)
+  工作区本地 skill 树
+- [prompt](/D:/fund-workspace/prompt)
+  工作流专用提示词
+- [reports](/D:/fund-workspace/reports)
+  Markdown 报告和复盘归档
+- [config](/D:/fund-workspace/config)
+  工作区统一配置
+
+关键文件：
+
+- [config/fund_agent.settings.json](/D:/fund-workspace/config/fund_agent.settings.json)
+  工作区统一配置真源
+- [WORKSPACE_MAP.md](/D:/fund-workspace/WORKSPACE_MAP.md)
+  新线程固定能力地图
+- [AGENTS.md](/D:/fund-workspace/AGENTS.md)
+  工作区级行为、风格和路由要求
+- [fund_agent/cli.py](/D:/fund-workspace/fund_agent/cli.py)
+  全部 CLI 子命令入口
+
+## 安装与环境
+
+基础环境：
 
 - Python 3.11+
-- Windows PowerShell 已验证可运行
+- Windows PowerShell
 
-## 安装
+安装基础运行时：
 
 ```powershell
 python -m venv .venv
@@ -33,18 +123,162 @@ pip install -r requirements.txt
 .\scripts\bootstrap.ps1 -Profile all
 ```
 
+可选 profile：
+
+- `base`
+- `xalpha`
+- `akshare`
+- `all`
+
 说明：
 
 - `requirements.txt` 是基础运行时
-- `requirements-xalpha.txt` 和 `requirements-akshare.txt` 分别对应两个隔离的增强环境
-- `xalpha` 和 `akshare` 不能放在同一个解释器里，因为它们要求的 `pandas` 主版本冲突
-- 高权限数据源不默认安装也不默认启用，避免把整个系统绑死在付费接口上
+- `requirements-xalpha.txt` 和 `requirements-akshare.txt` 分别对应两个隔离增强环境
+- `xalpha` 和 `akshare` 不能放在同一个解释器中，因为它们依赖的 `pandas` 主版本冲突
+- 高权限数据源默认不强启，避免把主链路绑死在付费接口上
 
-## 账本格式
+在增强环境里运行命令：
 
-示例文件：[data/holdings.sample.csv](/D:/fund-workspace/data/holdings.sample.csv)
+```powershell
+.\scripts\run-profile.ps1 -Profile xalpha -Command "import xalpha; print(xalpha.__version__)"
+.\scripts\run-profile.ps1 -Profile akshare -Command "import akshare; print(akshare.__version__)"
+```
 
-必填列：
+## 数据源与优先级
+
+### P1 本地真实输入
+
+来源：
+
+- [data](/D:/fund-workspace/data)
+- [tmp-review](/D:/fund-workspace/tmp-review)
+- `tmp-review/state.db`
+
+用途：
+
+- 真实持仓
+- 待确认订单
+- 目标仓位
+- 交易流水
+- 状态重建
+
+规则：
+
+- 本地输入是唯一真实组合来源
+- 外部数据只能增强，不能覆盖持仓真相
+
+### P2 公共基金数据
+
+当前主栈：
+
+- `eastmoney_fundgz`
+- `eastmoney_pingzhongdata`
+- `eastmoney_fundf10`
+
+用途：
+
+- 盘中估值
+- 最新净值
+- 基金经理
+- 规模
+- 前十大重仓股
+
+### P3 公共市场数据
+
+当前主栈：
+
+- 东方财富指数快照
+- 东方财富全市场广度分页
+- 东方财富主题板块/成分股
+
+自动回退：
+
+- 腾讯指数行情
+- 腾讯排行广度
+
+用途：
+
+- 大盘指数
+- 成交额
+- 上涨/下跌家数
+- 板块强弱
+- 主题量能和广度
+
+### P4 私有 Tushare
+
+用途：
+
+- 大盘主力资金
+- 北向资金
+- 主题概念资金
+- 行业资金
+- ETF 代理与代表股确认
+- 能力探测
+
+凭证相关环境变量：
+
+- `TUSHARE_TOKEN`
+- `TUSHARE_HTTP_URL`
+
+工作区也支持本地私有配置：
+
+- [config/tushare.private.json](/D:/fund-workspace/config/tushare.private.json)
+
+### P5 可选增强
+
+- `.venv-xalpha`
+- `.venv-akshare`
+
+用途：
+
+- 研究增强
+- 可选扩展
+- 后续回测
+
+## Tushare 接入现状
+
+这部分必须看清楚，避免把“可探测”误当成“已接入交易链路”。
+
+### 已进入交易判断主链路
+
+- `moneyflow_mkt_dc`
+  用途：判断大盘是否有主力承接
+- `moneyflow_hsgt`
+  用途：判断北向是否与大盘主力共振
+- `moneyflow_cnt_ths`
+  用途：判断概念主题资金是否确认强弱
+- `moneyflow_ind_ths`
+  用途：判断行业主题资金是否一致
+
+### 已进入辅助确认
+
+- `moneyflow_ths`
+  用途：代表股是否真有主力，不只是指数拖动
+- `fund_daily`
+  用途：用场内 ETF 代理主题活跃度和成交额
+
+### 已探测但未进入主链路
+
+- `moneyflow_dc`
+- `fund_share`
+- `ths_member`
+- `ths_index`
+- `top_inst`
+- `cyq_perf`
+- `cyq_chips`
+- `stk_holdernumber`
+- `top10_holders`
+
+这些端点有价值，但现在不能被当作尾盘交易硬开关。
+
+## 账本与状态文件
+
+示例文件：
+
+- [data/holdings.sample.csv](/D:/fund-workspace/data/holdings.sample.csv)
+- [data/holdings.template.csv](/D:/fund-workspace/data/holdings.template.csv)
+
+持仓账本必填列：
 
 - `fund_code`
 - `shares` 或 `cost_nav`
@@ -64,168 +298,206 @@ pip install -r requirements.txt
 - 如果没有 `shares`，但有 `cost_amount + cost_nav`，程序会自动反推份额
 - `manual_category` 可以覆盖程序基于基金名称的自动分类
 
-## 用法
+工作区当前常用输入：
 
-生成组合诊断报告：
+- [data/holdings_20260513_held.csv](/D:/fund-workspace/data/holdings_20260513_held.csv)
+- [data/pending_orders_20260513_midday.csv](/D:/fund-workspace/data/pending_orders_20260513_midday.csv)
+- [tmp-review/targets.generated.csv](/D:/fund-workspace/tmp-review/targets.generated.csv)
+- [tmp-review/state.db](/D:/fund-workspace/tmp-review/state.db)
+
+## 常用工作流
+
+### 1. 新线程自检
+
+```powershell
+python -m fund_agent workspace-map --json
+python -m fund_agent doctor --json
+```
+
+### 2. 组合诊断
 
 ```powershell
 python -m fund_agent diagnose --ledger data/holdings.sample.csv
+.\scripts\diagnose.ps1 -Ledger data/holdings.sample.csv
 ```
 
-生成再平衡方案：
+### 3. 每日/盘中简报
 
 ```powershell
-python -m fund_agent rebalance --ledger data/holdings.sample.csv --new-cash 1000
+python -m fund_agent briefing --ledger data/holdings_20260513_held.csv --fast
+.\scripts\briefing.ps1 -Ledger data/holdings_20260513_held.csv -Fast
 ```
 
-校验账本：
+### 4. 顾问总览
 
 ```powershell
-python -m fund_agent validate-ledger --ledger data/holdings.template.csv
+python -m fund_agent advisor --ledger data/holdings_20260513_held.csv --pending-orders data/pending_orders_20260513_midday.csv --fast
+.\scripts\advisor.ps1 -Ledger data/holdings_20260513_held.csv -PendingOrders data/pending_orders_20260513_midday.csv -Fast
 ```
 
-做环境与技能自检：
+### 5. 尾盘执行
 
 ```powershell
-python -m fund_agent doctor --live
+python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast
+.\scripts\trade-execution.ps1 -SimulateTime 14:52 -NewCash 2000 -Fast
 ```
 
-在指定增强环境里执行 Python：
+执行规则要点：
 
-```powershell
-.\scripts\run-profile.ps1 -Profile xalpha -Command "import xalpha; print(xalpha.__version__)"
-.\scripts\run-profile.ps1 -Profile akshare -Command "import akshare; print(akshare.__version__)"
-```
+- 默认优先尝试工作区现成输入
+- 当前时间 `>= 15:00 Asia/Shanghai` 时自动降级为 `只做计划不执行`
+- 关键实时字段缺失且会影响方向判断时自动降级为 `只做计划不执行`
+- 可用 `--simulate-time HH:MM` 做盘中模拟
+- 可用 `--focus-funds 025832,021033` 或 `--focus-boards BK0457` 指定重点对象
 
-生成每日简报：
-
-```powershell
-python -m fund_agent briefing --ledger data/holdings.sample.csv
-```
-
-生成统一顾问总览（已确认持仓 + 待确认订单 + 预期结构 + 后续动作）：
-
-```powershell
-python -m fund_agent advisor --ledger data/holdings_20260513_held.csv --pending-orders data/pending_orders_20260513_midday.csv
-.\scripts\advisor.ps1 -Ledger data/holdings_20260513_held.csv -PendingOrders data/pending_orders_20260513_midday.csv
-```
-
-生成交易流水模板：
-
-```powershell
-python -m fund_agent transactions template --output data/transactions.template.csv
-.\scripts\transactions-template.ps1 -Output data/transactions.template.csv
-```
-
-生成目标仓位模板：
-
-```powershell
-python -m fund_agent targets init --ledger data/holdings_20260513_held.csv --style aggressive --output data/targets.generated.csv
-.\scripts\targets-init.ps1 -Ledger data/holdings_20260513_held.csv -Style aggressive -Output data/targets.generated.csv
-```
-
-重建组合状态：
-
-```powershell
-python -m fund_agent state rebuild --ledger data/holdings_20260513_held.csv --targets data/targets.generated.csv --target-style aggressive --json
-```
-
-运行共享快照的多报告 session：
-
-```powershell
-python -m fund_agent session run --ledger data/holdings_20260513_held.csv --pending-orders data/pending_orders_20260513_midday.csv --targets data/targets.generated.csv --output-dir reports
-.\scripts\session-run.ps1 -Ledger data/holdings_20260513_held.csv -PendingOrders data/pending_orders_20260513_midday.csv -Targets data/targets.generated.csv -OutputDir reports
-```
-
-需要更快的盘中查看时，可加 `--fast`：
-
-```powershell
-python -m fund_agent advisor --ledger data/holdings_20260513_held.csv --pending-orders data/pending_orders_20260513_midday.csv --targets data/targets.generated.csv --fast
-python -m fund_agent session run --ledger data/holdings_20260513_held.csv --pending-orders data/pending_orders_20260513_midday.csv --targets data/targets.generated.csv --market-state data/market_state_20260513.json --fast --output-dir reports
-```
-
-`--fast` 模式当前会保留估值、净值、经理、收益率和执行建议，跳过较慢且盘中价值较低的重仓股穿透抓取。
-
-查看某个行业/主题板块的量能、涨跌分布、核心成交和基金映射：
+### 6. 主题板块确认
 
 ```powershell
 python -m fund_agent theme-board --board BK0457 --fund-code 025832
 .\scripts\theme-board.ps1 -Board BK0457 -FundCode 025832
 ```
 
-指定输出目录：
+### 7. 再平衡
 
 ```powershell
-python -m fund_agent diagnose --ledger data/holdings.sample.csv --output-dir reports
+python -m fund_agent rebalance --ledger data/holdings_20260513_held.csv --targets tmp-review/targets.generated.csv --new-cash 2000
+.\scripts\rebalance.ps1 -Ledger data/holdings_20260513_held.csv -Targets tmp-review/targets.generated.csv -NewCash 2000
 ```
 
-查看单只基金快照：
+### 8. 共享快照多报告
 
 ```powershell
-python -m fund_agent fund --code 161725
+python -m fund_agent session run --ledger data/holdings_20260513_held.csv --pending-orders data/pending_orders_20260513_midday.csv --targets tmp-review/targets.generated.csv --fast --output-dir reports
+.\scripts\session-run.ps1 -Ledger data/holdings_20260513_held.csv -PendingOrders data/pending_orders_20260513_midday.csv -Targets tmp-review/targets.generated.csv -OutputDir reports
 ```
 
-## 当前能力
+### 9. 目标仓位与交易流水维护
 
-- 基金盘中估值与最新净值
-- 基金经理与最新规模
-- 近 1 月 / 3 月 / 6 月 / 1 年收益率
-- 前十大重仓股解析
-- 组合收益、仓位权重、平台分布、类别分布
-- 重仓股重叠暴露
-- 规则化风险提示
-- 目标仓位再平衡规划
-- 交易流水模板与状态重建
-- aggressive / balanced 目标仓位工作流
-- 每日基金简报
-- 已确认 / 待确认 / 预期结构一体化顾问总览
-- 单次 session 多报告输出
-- session 级共享快照复用
-- `--fast` 轻量分析模式
-- `session_summary.json` 耗时与动作诊断
-- 主题板块量能 / 广度 / 核心成交穿透
+```powershell
+python -m fund_agent targets init --ledger data/holdings_20260513_held.csv --style aggressive --output tmp-review/targets.generated.csv
+python -m fund_agent targets validate --input tmp-review/targets.generated.csv
+python -m fund_agent transactions template --output data/transactions.template.csv
+python -m fund_agent state rebuild --ledger data/holdings_20260513_held.csv --targets tmp-review/targets.generated.csv --json
+```
 
-## 已配置的技能方向
+### 10. SQLite 账本
 
-- `fund-core-knowledge`：做基金产品类型、交易规则、费用、筛选、风险与合规基线问答
-- `fund-portfolio-diagnosis`：做组合诊断、集中度和重仓股重叠分析
-- `fund-rebalance-planner`：做目标仓位偏离和加减仓规划
-- `fund-daily-briefing`：做每日/盘中基金观察简报
-- `fund-ledger-maintenance`：做账本模板、字段校验和规范化
-- `fund-tactical-allocation`：做进攻型基金配置、尾盘决策、弱换强和盘后复盘
+```powershell
+python -m fund_agent ledger-db init --db tmp-review/state.db
+python -m fund_agent ledger-db import-csv --db tmp-review/state.db --ledger data/holdings_20260513_held.csv
+python -m fund_agent ledger-db stats --db tmp-review/state.db
+```
 
-## 统一设置
+## 命令矩阵
+
+### 自检类
+
+- `python -m fund_agent workspace-map`
+- `python -m fund_agent doctor --json`
+- `python -m fund_agent xalpha-status --json`
+- `python -m fund_agent tushare-check --json`
+- `python -m fund_agent tushare-probe --json`
+
+### 组合类
+
+- `python -m fund_agent diagnose`
+- `python -m fund_agent briefing`
+- `python -m fund_agent advisor`
+- `python -m fund_agent rebalance`
+- `python -m fund_agent session run`
+- `python -m fund_agent trade-execution`
+
+### 市场类
+
+- `python -m fund_agent market-state fetch --json`
+- `python -m fund_agent theme-board --board <BK code>`
+- `python -m fund_agent fund --code <fund code>`
+
+### 状态维护类
+
+- `python -m fund_agent validate-ledger`
+- `python -m fund_agent targets init`
+- `python -m fund_agent targets validate`
+- `python -m fund_agent transactions template`
+- `python -m fund_agent state rebuild`
+- `python -m fund_agent ledger-db ...`
+- `python -m fund_agent ocr-normalize`
+
+## 私有 Tushare 初始化
+
+统一初始化方式：
+
+```python
+from fund_agent.tushare_init import init_tushare_pro
+
+pro = init_tushare_pro()
+```
+
+标准验证样例：
+
+```python
+from fund_agent.tushare_init import sample_private_tushare_call
+
+index_df, bar_df = sample_private_tushare_call()
+print(index_df)
+print(bar_df)
+```
+
+如果怀疑是私有 endpoint 没有被正确写入，先核对：
+
+```python
+pro._DataApi__http_url = "http://118.89.66.41:8010/"
+```
+
+## 已配置的工作区技能
+
+- `fund-core-knowledge`
+  基金产品类型、交易规则、费用、合规和路由基线
+- `fund-portfolio-diagnosis`
+  组合诊断、集中度和重仓重叠分析
+- `fund-rebalance-planner`
+  目标仓位偏离和加减仓规划
+- `fund-daily-briefing`
+  每日/盘中基金观察简报
+- `fund-ledger-maintenance`
+  账本模板、字段校验和规范化
+- `fund-tactical-allocation`
+  进攻型基金配置、尾盘决策、弱换强和盘后复盘
+
+## 配置真源
 
 统一配置文件：[config/fund_agent.settings.json](/D:/fund-workspace/config/fund_agent.settings.json)
 
-目前已经把这些设置固化进去：
+当前已经固化的关键设置：
 
 - 公共数据源优先级：`fundgz -> pingzhongdata -> fundf10`
 - 可选增强：`xalpha`、`akshare`
-- 可选增强运行方式：分离虚拟环境 `.venv-xalpha`、`.venv-akshare`
 - 可选高级连接器：`ifind`、`xtick`、`tushare`
-- 默认关闭：支付宝私有同步、券商 Cookie 自动化
+- 市场快照广度分页与回退配置
 - 风险阈值：单基金、前三大、单类别、单股票穿透暴露
-- 工作区本地 Skills 根路径与必备技能清单
+- 工作区本地 skill 清单
+- 用户画像和输出偏好
 
-## 能力吸收映射
+## 速度与稳定性原则
 
-- `real-time-fund` / `FundVal-Live`：吸收了盘中估值、前十大重仓、观察列表和简报思路
-- `agent-fund-analysis-skill`：吸收了单基金快照与报告化输出思路
-- `china-fund-analysis`：吸收了组合分类和轻量标签化思路
-- `fund-strategy` / `investool`：吸收了目标仓位、资金分配和规则化规划思路
-- `xalpha`：保留为下一阶段的交易流水和回测增强方向，当前基座先不强绑重依赖
+- 优先统一入口，减少重复抓取
+- 盘中速度优先时使用 `--fast`
+- 全市场广度优先东财分页，失败自动回退腾讯
+- 基金详情和板块历史优先命中本地缓存
+- 高价值决策信号优先接入，不追求一次性接全所有端点
 
-## 可选增强依赖
+## 已知边界
 
-- `xalpha==0.12.3`
-- `akshare==1.18.60`
+- 盘中基金估值只是参考，不代表最终净值
+- 场外基金 15:00 后不能伪装成“今天执行”
+- 关键字段缺失时必须降级为 `只做计划不执行`
+- Probe-only 的 Tushare 端点不能当交易执行硬开关
+- `xalpha` / `akshare` 目前仍是增强环境，不是主链路基础依赖
 
-这两个版本是我按 2026-05-08 当前 PyPI 状态固定的。因为依赖冲突，它们被拆进不同的虚拟环境里管理。
+## 后续升级方向
 
-## 下一步建议
-
-- 加一层 SQLite 账本
-- 接 `xalpha` 做交易明细和策略回测
-- 加 OCR 导入支付宝截图
-- 加日报 / 周报 / 再平衡提醒
+- 把 `fund_share` 和 `ths_member` 真正接入主题确认链路
+- 继续完善 Tushare probe-only 到 active 的接入闭环
+- 扩展 SQLite 账本与交易流水使用面
+- 评估 `xalpha` 在交易流水和回测中的实际引入方式
+- 补日报、周报、阶段复盘自动化

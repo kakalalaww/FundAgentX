@@ -191,6 +191,61 @@ def _render_advisor_markdown(report: AdvisorReport) -> str:
         lines.append(f"- 主线：{report.market_state.primary_theme or '--'}")
         lines.append(f"- 政策支持分：{report.market_state.policy_support_score:.2f}")
         lines.append("")
+    if report.market_snapshot is not None:
+        lines.append("## 市场快照")
+        lines.append("")
+        for label in ("上证", "深成", "创业板", "沪深300", "科创50", "中证1000"):
+            quote = report.market_snapshot.indices.get(label)
+            if quote is None:
+                lines.append(f"- {label}: 数据缺失")
+                continue
+            lines.append(
+                f"- {label}: {_fmt_pct_value(quote.pct_change)} | 成交额 {_fmt_amount_yi(quote.amount_yuan)} | "
+                f"换手 {_fmt_pct_value(quote.turnover_pct)} | 振幅 {_fmt_pct_value(quote.amplitude_pct)}"
+            )
+        if report.market_snapshot.total_amount_yuan is not None:
+            lines.append(
+                f"- 两市成交额: {_fmt_amount_yi(report.market_snapshot.total_amount_yuan)} | "
+                f"较5日均额 {_fmt_pct_value(report.market_snapshot.amount_vs_5d_pct)}"
+            )
+        else:
+            lines.append("- 两市成交额: 数据缺失")
+        if report.market_snapshot.breadth is not None:
+            breadth = report.market_snapshot.breadth
+            lines.append(
+                f"- 全市场涨跌家数: 上涨 {breadth.up_count} / 下跌 {breadth.down_count} / 平盘 {breadth.flat_count} / "
+                f"涨停 {breadth.limit_up_count} / 跌停 {breadth.limit_down_count} / 来源 {breadth.source}"
+            )
+        else:
+            lines.append("- 全市场涨跌家数: 数据缺失")
+        if report.market_snapshot.market_flow is not None:
+            lines.append(
+                f"- 主力资金面: {report.market_snapshot.market_flow.summary} | "
+                f"交易日 {report.market_snapshot.market_flow.trade_date or '--'} | "
+                f"信号 {report.market_snapshot.market_flow.signal}"
+            )
+        if report.market_snapshot.theme_contexts:
+            lines.append("- 主题战术信号:")
+            for fund_code, context in sorted(report.market_snapshot.theme_contexts.items()):
+                chunks = [f"{fund_code} {context.theme_name}"]
+                if context.concept_flow is not None:
+                    chunks.append(
+                        f"概念 {context.concept_flow.signal} "
+                        f"({context.concept_flow.trade_date or '--'})"
+                    )
+                if context.industry_flow is not None:
+                    chunks.append(
+                        f"行业 {context.industry_flow.signal} "
+                        f"({context.industry_flow.trade_date or '--'})"
+                    )
+                if context.market_flow is not None:
+                    chunks.append(f"市场 {context.market_flow.signal}")
+                if context.warnings:
+                    chunks.append("告警 " + ",".join(context.warnings))
+                lines.append("- " + " | ".join(chunks))
+        if report.market_snapshot.warnings:
+            lines.append("- 市场快照告警: " + " | ".join(report.market_snapshot.warnings))
+        lines.append("")
     lines.append("## 待确认订单")
     lines.append("")
     if report.pending_orders:
@@ -259,3 +314,15 @@ def _render_advisor_markdown(report: AdvisorReport) -> str:
         for item in report.warnings:
             lines.append(f"- {item}")
     return "\n".join(lines)
+
+
+def _fmt_amount_yi(value: float | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value / 1e8:.2f}亿"
+
+
+def _fmt_pct_value(value: float | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value:.2f}%"

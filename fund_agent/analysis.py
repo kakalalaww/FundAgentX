@@ -6,6 +6,7 @@ from typing import Any
 
 from .config import load_settings
 from .models import FundSnapshot, LedgerPosition, PortfolioReport, PositionReport
+from .theme_registry import resolve_theme_name
 
 
 class PortfolioAnalyzer:
@@ -60,7 +61,7 @@ class PortfolioAnalyzer:
                     note=position.note,
                     target_style="aggressive",
                     category=position.manual_category or fund_type,
-                    theme=position.manual_category or "",
+                    theme=resolve_theme_name(position.fund_code, fallback=position.manual_category or ""),
                 )
             )
             total_cost += position.cost_amount

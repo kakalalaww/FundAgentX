@@ -4,6 +4,8 @@ This workspace has a canonical private Tushare initializer:
 
 - code path: `D:\fund-workspace\fund_agent\tushare_private.py`
 - main entry: `create_tushare_pro()`
+- canonical import file: `D:\fund-workspace\fund_agent\tushare_init.py`
+- canonical import function: `init_tushare_pro()`
 - workspace secret config: `D:\fund-workspace\config\tushare.private.json`
 
 ## Runtime Rules
@@ -18,9 +20,9 @@ This workspace has a canonical private Tushare initializer:
 ## Equivalent Initialization
 
 ```python
-from fund_agent.tushare_private import create_tushare_pro
+from fund_agent.tushare_init import init_tushare_pro
 
-pro = create_tushare_pro()
+pro = init_tushare_pro()
 ```
 
 This is the workspace-equivalent form of:
@@ -28,7 +30,7 @@ This is the workspace-equivalent form of:
 ```python
 import tushare as ts
 
-pro = ts.pro_api('<TOKEN>')  # 使用 config/tushare.private.json 里的 token
+pro = ts.pro_api('6a1cdbc828f23330f4fa92c60e95af6acdf3434a1d29e495f2f34064')
 pro._DataApi__http_url = "http://118.89.66.41:8010/"
 
 df = pro.index_basic(limit=5)
@@ -42,6 +44,26 @@ print(df)
 
 ```python
 pro._DataApi__http_url = "http://118.89.66.41:8010/"
+```
+
+## Standard Reusable File
+
+Future code in this workspace should initialize Tushare through:
+
+```python
+from fund_agent.tushare_init import init_tushare_pro
+
+pro = init_tushare_pro()
+```
+
+If you want the exact verification sequence in reusable form:
+
+```python
+from fund_agent.tushare_init import sample_private_tushare_call
+
+index_df, bar_df = sample_private_tushare_call()
+print(index_df)
+print(bar_df)
 ```
 
 ## Validation Command

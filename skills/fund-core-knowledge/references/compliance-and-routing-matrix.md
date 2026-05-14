@@ -43,6 +43,7 @@ Typical fields that vary by product:
   - `fund-rebalance-planner`
 - tactical execution, tail-close buy or sell, weak-to-strong:
   - `fund-tactical-allocation`
+  - prefer the unified command `python -m fund_agent trade-execution ...` in this workspace
 - board strength behind a concentrated theme:
   - `theme-board` workflow and `fund-daily-briefing`
 

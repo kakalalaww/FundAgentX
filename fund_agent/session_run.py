@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .briefing import render_daily_briefing
 from .datasource import EastmoneyClient
+from .market_snapshot import BroadMarketClient, market_snapshot_to_dict
 from .planning import build_rebalance_plan
 from .portfolio_workflow import build_advisor_report, build_portfolio_report, build_portfolio_state_from_inputs, write_session_summary
 from .reporting import write_advisor_report, write_briefing_report, write_markdown_report, write_rebalance_report
@@ -43,6 +44,7 @@ def run_session(
     client = EastmoneyClient()
     snapshot_codes = sorted({item.fund_code for item in state.positions}.union(item.fund_code for item in state.pending_orders))
     snapshots = client.fetch_snapshots(snapshot_codes, fast=analysis_mode == "fast")
+    market_snapshot = BroadMarketClient().fetch_snapshot()
 
     portfolio_report = build_portfolio_report(
         positions=state.positions,
@@ -71,6 +73,7 @@ def run_session(
             preloaded_state=state,
             preloaded_snapshots=snapshots,
             preloaded_confirmed_report=portfolio_report,
+            preloaded_market_snapshot=market_snapshot,
         )
         advisor_report_path = str(write_advisor_report(advisor_report, target_dir))
         if with_rebalance and advisor_report.expected_rebalance_plan is not None:
@@ -89,6 +92,7 @@ def run_session(
             state.positions,
             snapshots,
             source_name="东方财富 fundgz / pingzhongdata / fundf10",
+            market_snapshot=market_snapshot,
         )
         briefing_report_path = str(write_briefing_report(markdown, target_dir))
 
@@ -119,6 +123,7 @@ def run_session(
             "transactions": len(state.transactions),
             "targets": len(state.target_profiles),
             "snapshot_count": len(snapshots),
+            "market_snapshot": market_snapshot_to_dict(market_snapshot),
             "blocked_action_count": blocked_action_count,
             "actionable_buy_count": actionable_buy_count,
             "actionable_sell_count": actionable_sell_count,

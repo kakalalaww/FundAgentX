@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .ledger import load_ledger
 from .models import LedgerPosition, TargetProfile
+from .theme_registry import resolve_theme_name
 
 
 def _normalize_code(raw: str) -> str:
@@ -107,7 +108,7 @@ def generate_target_profiles(
                 fund_code=position.fund_code,
                 fund_name=position.fund_name,
                 category=position.manual_category,
-                theme=position.manual_category,
+                theme=resolve_theme_name(position.fund_code, fallback=position.manual_category),
                 aggressive_weight=aggressive_weight,
                 balanced_weight=balanced_weight,
                 max_weight=max(aggressive_weight, balanced_weight, 0.25),

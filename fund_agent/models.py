@@ -84,6 +84,70 @@ class MarketState:
 
 
 @dataclass(frozen=True)
+class IndexQuote:
+    symbol: str
+    name: str
+    latest: float | None
+    pct_change: float | None
+    amount_yuan: float | None
+    turnover_pct: float | None
+    amplitude_pct: float | None
+
+
+@dataclass(frozen=True)
+class MarketBreadth:
+    total_count: int
+    up_count: int
+    down_count: int
+    flat_count: int
+    limit_up_count: int
+    limit_down_count: int
+    amount_total_yuan: float
+    source: str
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TacticalSignal:
+    name: str
+    source: str
+    trade_date: str | None = None
+    as_of: datetime | None = None
+    signal: str = "neutral"
+    summary: str = ""
+    metrics: dict[str, float | int | str | None] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ThemeTacticalContext:
+    fund_code: str
+    theme_name: str
+    board_code: str | None = None
+    board_name: str | None = None
+    market_flow: TacticalSignal | None = None
+    concept_flow: TacticalSignal | None = None
+    industry_flow: TacticalSignal | None = None
+    representative_flow: TacticalSignal | None = None
+    proxy_etf_flow: TacticalSignal | None = None
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class BroadMarketSnapshot:
+    generated_at: datetime
+    indices: dict[str, IndexQuote]
+    breadth: MarketBreadth | None
+    total_amount_yuan: float | None
+    avg_5d_amount_yuan: float | None
+    amount_vs_5d_pct: float | None
+    market_flow: TacticalSignal | None = None
+    previous_5d_amount_yuan: dict[str, float] = field(default_factory=dict)
+    theme_contexts: dict[str, ThemeTacticalContext] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class FundHolding:
     stock_code: str
     stock_name: str
@@ -173,6 +237,7 @@ class AdvisorReport:
     pending_orders: list[PendingOrder]
     target_profiles: list[TargetProfile]
     market_state: MarketState | None
+    market_snapshot: BroadMarketSnapshot | None
     expected_rebalance_plan: RebalancePlan | None
     execution_warnings: list[str]
     warnings: list[str]

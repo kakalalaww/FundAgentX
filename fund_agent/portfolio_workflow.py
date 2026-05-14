@@ -10,8 +10,18 @@ from .decision_engine import extend_suggestions_with_market_state
 from .execution_rules import evaluate_execution_constraints
 from .ledger import load_ledger
 from .ledger_db import load_positions_from_db, load_target_profiles_from_db, load_transactions_from_db
+from .market_snapshot import BroadMarketClient
 from .market_state import load_market_state
-from .models import AdvisorReport, FundSnapshot, LedgerPosition, MarketState, PendingOrder, PortfolioReport, PortfolioState
+from .models import (
+    AdvisorReport,
+    BroadMarketSnapshot,
+    FundSnapshot,
+    LedgerPosition,
+    MarketState,
+    PendingOrder,
+    PortfolioReport,
+    PortfolioState,
+)
 from .pending_orders import load_pending_orders
 from .planning import build_rebalance_plan, rebuild_plan_with_actions
 from .positions_state import build_portfolio_state
@@ -158,6 +168,7 @@ def build_advisor_report(
     preloaded_state: PortfolioState | None = None,
     preloaded_snapshots: dict[str, FundSnapshot] | None = None,
     preloaded_confirmed_report: PortfolioReport | None = None,
+    preloaded_market_snapshot: BroadMarketSnapshot | None = None,
 ) -> AdvisorReport:
     transactions_source: str | None = None
     if preloaded_state is None:
@@ -184,6 +195,7 @@ def build_advisor_report(
         elif db_path and state.transactions:
             transactions_source = str(Path(db_path).resolve())
     market_state, market_state_resolved = load_market_state_optional(market_state_path)
+    market_snapshot = preloaded_market_snapshot or BroadMarketClient().fetch_snapshot()
 
     if preloaded_snapshots is None:
         client = EastmoneyClient()
@@ -262,6 +274,22 @@ def build_advisor_report(
         "blocked_action_count": blocked_count,
         "actionable_buy_count": actionable_buy_count,
         "actionable_sell_count": actionable_sell_count,
+        "market_snapshot_warning_count": len(market_snapshot.warnings),
+        "market_breadth_available": market_snapshot.breadth is not None,
+        "market_amount_vs_5d_pct": market_snapshot.amount_vs_5d_pct,
+        "market_flow_signal": market_snapshot.market_flow.signal if market_snapshot.market_flow is not None else None,
+        "market_flow_trade_date": market_snapshot.market_flow.trade_date if market_snapshot.market_flow is not None else None,
+        "theme_context_count": len(market_snapshot.theme_contexts),
+        "theme_signals": {
+            fund_code: {
+                "theme_name": context.theme_name,
+                "concept_signal": context.concept_flow.signal if context.concept_flow is not None else None,
+                "industry_signal": context.industry_flow.signal if context.industry_flow is not None else None,
+                "market_signal": context.market_flow.signal if context.market_flow is not None else None,
+                "warnings": list(context.warnings),
+            }
+            for fund_code, context in market_snapshot.theme_contexts.items()
+        },
     }
 
     return AdvisorReport(
@@ -279,6 +307,7 @@ def build_advisor_report(
         pending_orders=state.pending_orders,
         target_profiles=state.target_profiles,
         market_state=market_state,
+        market_snapshot=market_snapshot,
         expected_rebalance_plan=expected_rebalance_plan,
         execution_warnings=execution_warnings,
         warnings=warnings,

@@ -25,8 +25,12 @@ Use this local skill when the user is discussing aggressive fund configuration, 
 3. If the question turns on exact product rules, execution cutoffs, or fee logic, cross-read `../fund-core-knowledge/SKILL.md`.
 4. Read `references/system-playbook.md` for the full tactical framework.
 5. For same-day tail-close execution, read `references/tail-close-decision-manual.md`.
-6. For a live or simulated decision, fill `references/tail-close-checklist.md`.
-7. After the close, use `references/post-close-review-template.md`.
+6. For a live or simulated same-day tail-close decision in this workspace, prefer:
+   - `python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast`
+   - or `.\scripts\trade-execution.ps1 -SimulateTime 14:52 -NewCash 2000 -Fast`
+7. Only fall back to separate `briefing` + `theme-board` + manual synthesis when the unified entrypoint cannot run cleanly.
+8. For a live or simulated decision, fill `references/tail-close-checklist.md`.
+9. After the close, use `references/post-close-review-template.md`.
 
 ## Default Stance
 

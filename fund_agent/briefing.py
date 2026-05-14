@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from .models import FundSnapshot, LedgerPosition
+from .models import BroadMarketSnapshot, FundSnapshot, LedgerPosition
 
 
 def render_daily_briefing(
@@ -10,6 +10,7 @@ def render_daily_briefing(
     snapshots: dict[str, FundSnapshot],
     *,
     source_name: str,
+    market_snapshot: BroadMarketSnapshot | None = None,
 ) -> str:
     rows = []
     for position in positions:
@@ -27,6 +28,54 @@ def render_daily_briefing(
     lines.append(f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"- 数据来源：`{source_name}`")
     lines.append("")
+    if market_snapshot is not None:
+        lines.append("## 市场快照")
+        lines.append("")
+        for label in ("上证", "深成", "创业板", "沪深300", "科创50", "中证1000"):
+            quote = market_snapshot.indices.get(label)
+            if quote is None:
+                lines.append(f"- {label}: 数据缺失")
+                continue
+            lines.append(
+                f"- {label}: {_fmt_pct(quote.pct_change)}，成交额 {_fmt_amount_yi(quote.amount_yuan)}，"
+                f"换手 {_fmt_pct(quote.turnover_pct)}，振幅 {_fmt_pct(quote.amplitude_pct)}"
+            )
+        if market_snapshot.total_amount_yuan is not None:
+            lines.append(
+                f"- 两市成交额: {_fmt_amount_yi(market_snapshot.total_amount_yuan)}，"
+                f"较5日均额 {_fmt_pct(market_snapshot.amount_vs_5d_pct)}"
+            )
+        else:
+            lines.append("- 两市成交额: 数据缺失")
+        if market_snapshot.breadth is not None:
+            lines.append(
+                f"- 全市场涨跌家数: 上涨 {market_snapshot.breadth.up_count} / 下跌 {market_snapshot.breadth.down_count} / "
+                f"平盘 {market_snapshot.breadth.flat_count} / 涨停 {market_snapshot.breadth.limit_up_count} / "
+                f"跌停 {market_snapshot.breadth.limit_down_count} / 来源 {market_snapshot.breadth.source}"
+            )
+        else:
+            lines.append("- 全市场涨跌家数: 数据缺失")
+        if market_snapshot.market_flow is not None:
+            lines.append(
+                f"- 主力资金面: {market_snapshot.market_flow.summary} | "
+                f"交易日 {market_snapshot.market_flow.trade_date or '--'} | 信号 {market_snapshot.market_flow.signal}"
+            )
+        if market_snapshot.theme_contexts:
+            lines.append("- 战术主题信号:")
+            for fund_code, context in sorted(market_snapshot.theme_contexts.items()):
+                fragments = [f"{fund_code} {context.theme_name}"]
+                if context.concept_flow is not None:
+                    fragments.append(f"概念={context.concept_flow.signal}")
+                if context.industry_flow is not None:
+                    fragments.append(f"行业={context.industry_flow.signal}")
+                if context.market_flow is not None:
+                    fragments.append(f"市场={context.market_flow.signal}")
+                if context.warnings:
+                    fragments.append("告警=" + ",".join(context.warnings))
+                lines.append("- " + " | ".join(fragments))
+        if market_snapshot.warnings:
+            lines.append("- 市场快照告警: " + " | ".join(market_snapshot.warnings))
+        lines.append("")
     lines.append("## 快照")
     lines.append("")
     lines.append("| 基金代码 | 基金名称 | 类型 | 估算涨跌 | 估算净值 | 最新净值日 | 近1月 | 近1年 | 经理 | 预警 |")
@@ -91,3 +140,9 @@ def _fmt_float(value: float | None) -> str:
     if value is None:
         return "--"
     return f"{value:.4f}" if value < 10 else f"{value:.2f}"
+
+
+def _fmt_amount_yi(value: float | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value / 1e8:.2f}亿"

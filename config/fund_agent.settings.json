@@ -10,7 +10,7 @@
   },
   "risk_thresholds": {
     "single_fund_weight_warn": 0.40,
-    "top3_weight_warn": 0.85,
+    "top3_weight_warn": 0.90,
     "single_category_warn": 0.85,
     "single_stock_overlap_warn": 0.12
   },
@@ -35,6 +35,25 @@
     "disabled_by_default": [
       "alipay_private_sync",
       "broker_cookie_automation"
+    ]
+  },
+  "market_snapshot": {
+    "request_timeout_seconds": 15,
+    "breadth_page_size": 200,
+    "breadth_request_pause_ms": 25,
+    "tencent_page_size": 200,
+    "tencent_request_pause_ms": 0,
+    "per_host_retries": 2,
+    "trust_env_proxy": false,
+    "stock_hosts": [
+      "https://push2.eastmoney.com/api/qt/stock/get",
+      "https://82.push2.eastmoney.com/api/qt/stock/get",
+      "https://33.push2.eastmoney.com/api/qt/stock/get"
+    ],
+    "breadth_hosts": [
+      "https://82.push2.eastmoney.com/api/qt/clist/get",
+      "https://push2.eastmoney.com/api/qt/clist/get",
+      "https://33.push2.eastmoney.com/api/qt/clist/get"
     ]
   },
   "skills": {

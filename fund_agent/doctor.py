@@ -11,6 +11,7 @@ import requests
 
 from .config import load_settings
 from .tushare_private import check_tushare_connection, has_tushare_credentials
+from .workspace_map import build_workspace_map
 
 
 def run_doctor(*, live: bool = False) -> dict[str, Any]:
@@ -35,6 +36,7 @@ def run_doctor(*, live: bool = False) -> dict[str, Any]:
             "rebalance_script": _path_status(workspace_root / "scripts" / "rebalance.ps1"),
             "briefing_script": _path_status(workspace_root / "scripts" / "briefing.ps1"),
             "advisor_script": _path_status(workspace_root / "scripts" / "advisor.ps1"),
+            "trade_execution_script": _path_status(workspace_root / "scripts" / "trade-execution.ps1"),
             "session_run_script": _path_status(workspace_root / "scripts" / "session-run.ps1"),
             "targets_init_script": _path_status(workspace_root / "scripts" / "targets-init.ps1"),
             "transactions_template_script": _path_status(workspace_root / "scripts" / "transactions-template.ps1"),
@@ -86,6 +88,7 @@ def run_doctor(*, live: bool = False) -> dict[str, Any]:
         if has_tushare_credentials():
             result["network"]["private_tushare"] = _live_tushare_status()
 
+    result["workspace_map"] = build_workspace_map()
     result["summary"] = _build_summary(result)
     return result
 
@@ -149,6 +152,25 @@ def format_doctor_text(result: dict[str, Any]) -> str:
     lines.append("Summary:")
     for item in result["summary"]:
         lines.append(f"- {item}")
+    workspace_map = result.get("workspace_map") or {}
+    routing_matrix = workspace_map.get("routing_matrix") or []
+    if routing_matrix:
+        lines.append("")
+        lines.append("Recommended Routes:")
+        for item in routing_matrix:
+            lines.append(f"- {item['intent']}: {item['preferred']}")
+    tushare_map = (workspace_map.get("tushare_integration") or {})
+    integrated = tushare_map.get("integrated_execution_gate") or []
+    probe_only = tushare_map.get("probe_only") or []
+    if integrated or probe_only:
+        lines.append("")
+        lines.append("Tushare Routing:")
+        if integrated:
+            active_names = ", ".join(item["endpoint"] for item in integrated)
+            lines.append(f"- active_execution_gate: {active_names}")
+        if probe_only:
+            probe_names = ", ".join(item["endpoint"] for item in probe_only)
+            lines.append(f"- probe_only: {probe_names}")
     return "\n".join(lines)
 
 

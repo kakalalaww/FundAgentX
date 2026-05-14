@@ -1,15 +1,23 @@
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+import hashlib
+import json
+from pathlib import Path
 import re
 from typing import Any
+from concurrent.futures import ThreadPoolExecutor
 
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from .config import load_settings
 from .datasource import EastmoneyClient
 from .models import FundSnapshot
+from .theme_registry import get_theme_registry_entry
+from .tushare_init import init_tushare_pro
+from .tushare_private import has_tushare_credentials
 
 
 def _to_float(value: object, *, scale: float = 1.0) -> float | None:
@@ -136,9 +144,57 @@ def build_fund_board_link(snapshot: FundSnapshot, constituents: list[dict[str, A
     }
 
 
+def build_representative_stock_flow(
+    snapshot: FundSnapshot,
+    constituents: list[dict[str, Any]],
+    *,
+    stock_flow_rows: dict[str, dict[str, Any]],
+    limit: int = 2,
+) -> dict[str, Any]:
+    if not snapshot.top_holdings or not constituents or not stock_flow_rows or limit <= 0:
+        return {"items": [], "matched_weight_pct": 0.0}
+
+    constituent_codes = {str(item.get("code") or "") for item in constituents}
+    items: list[dict[str, Any]] = []
+    matched_weight = 0.0
+    for holding in snapshot.top_holdings:
+        if holding.stock_code not in constituent_codes:
+            continue
+        flow = stock_flow_rows.get(holding.stock_code)
+        if not flow:
+            continue
+        matched_weight += holding.nav_weight_pct
+        items.append(
+            {
+                "stock_code": holding.stock_code,
+                "stock_name": holding.stock_name,
+                "fund_weight_pct": holding.nav_weight_pct,
+                "trade_date": str(flow.get("trade_date") or ""),
+                "pct_change": _to_float(flow.get("pct_change")),
+                "net_amount": _to_float(flow.get("net_amount")),
+                "net_d5_amount": _to_float(flow.get("net_d5_amount")),
+                "buy_lg_amount": _to_float(flow.get("buy_lg_amount")),
+                "buy_md_amount": _to_float(flow.get("buy_md_amount")),
+                "buy_sm_amount": _to_float(flow.get("buy_sm_amount")),
+            }
+        )
+        if len(items) >= limit:
+            break
+    return {"items": items, "matched_weight_pct": matched_weight}
+
+
 class EastmoneyBoardClient:
     def __init__(self, timeout: int = 15) -> None:
         self.timeout = timeout
+        settings = load_settings()
+        cache_root = Path(settings.get("cache_dir", ".cache"))
+        self.cache_dir = cache_root / "board_watch"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        market_settings = settings.get("market_snapshot", {}) if isinstance(settings, dict) else {}
+        self.spot_cache_ttl_seconds = int(market_settings.get("board_spot_cache_ttl_seconds", 60))
+        self.constituents_cache_ttl_seconds = int(market_settings.get("board_constituents_cache_ttl_seconds", 180))
+        self.history_cache_ttl_seconds = int(market_settings.get("board_history_cache_ttl_seconds", 1800))
+        self.listing_cache_ttl_seconds = int(market_settings.get("board_listing_cache_ttl_seconds", 1800))
         self.session = requests.Session()
         self.session.headers.update(
             {
@@ -182,7 +238,7 @@ class EastmoneyBoardClient:
         raise ValueError(f"board not found: {symbol}")
 
     def fetch_board_listing(self) -> list[dict[str, Any]]:
-        data = self._get_json(
+        data = self._get_json_cached(
             "https://17.push2.eastmoney.com/api/qt/clist/get",
             params={
                 "pn": "1",
@@ -200,6 +256,8 @@ class EastmoneyBoardClient:
                     "f124,f107,f104,f105,f140,f141,f207,f208,f209,f222"
                 ),
             },
+            ttl_seconds=self.listing_cache_ttl_seconds,
+            cache_key="board-listing",
         )
         rows = data.get("data", {}).get("diff", []) or []
         result: list[dict[str, Any]] = []
@@ -219,7 +277,7 @@ class EastmoneyBoardClient:
         return result
 
     def fetch_board_spot(self, board_code: str) -> dict[str, Any]:
-        data = self._get_json(
+        data = self._get_json_cached(
             "https://91.push2.eastmoney.com/api/qt/stock/get",
             params={
                 "fields": "f43,f44,f45,f46,f47,f48,f170,f171,f168,f169",
@@ -228,6 +286,8 @@ class EastmoneyBoardClient:
                 "fltt": "1",
                 "secid": f"90.{board_code}",
             },
+            ttl_seconds=self.spot_cache_ttl_seconds,
+            cache_key=f"board-spot-{board_code}",
         )
         payload = data.get("data", {}) or {}
         return {
@@ -244,7 +304,7 @@ class EastmoneyBoardClient:
         }
 
     def fetch_board_constituents(self, board_code: str) -> list[dict[str, Any]]:
-        data = self._get_json(
+        data = self._get_json_cached(
             "https://29.push2.eastmoney.com/api/qt/clist/get",
             params={
                 "pn": "1",
@@ -261,6 +321,8 @@ class EastmoneyBoardClient:
                     "f20,f21,f23,f24,f25,f22,f11,f62,f128,f136,f115,f152,f45"
                 ),
             },
+            ttl_seconds=self.constituents_cache_ttl_seconds,
+            cache_key=f"board-constituents-{board_code}",
         )
         rows = data.get("data", {}).get("diff", []) or []
         result: list[dict[str, Any]] = []
@@ -293,7 +355,7 @@ class EastmoneyBoardClient:
         start_date: str,
         end_date: str,
     ) -> list[dict[str, Any]]:
-        data = self._get_json(
+        data = self._get_json_cached(
             "http://7.push2his.eastmoney.com/api/qt/stock/kline/get",
             params={
                 "secid": f"90.{board_code}",
@@ -306,6 +368,8 @@ class EastmoneyBoardClient:
                 "smplmt": "10000",
                 "lmt": "1000000",
             },
+            ttl_seconds=self.history_cache_ttl_seconds,
+            cache_key=f"board-history-{board_code}-{start_date}-{end_date}",
         )
         klines = data.get("data", {}).get("klines", []) or []
         result: list[dict[str, Any]] = []
@@ -351,27 +415,40 @@ class EastmoneyBoardClient:
         errors: list[str] = []
         spot: dict[str, Any] = {}
         constituents: list[dict[str, Any]] = []
-
-        try:
-            spot = self.fetch_board_spot(board_code)
-        except requests.RequestException as exc:
-            errors.append(f"spot_unavailable: {exc}")
-
-        try:
-            constituents = self.fetch_board_constituents(board_code)
-        except requests.RequestException as exc:
-            errors.append(f"constituents_unavailable: {exc}")
+        history: list[dict[str, Any]] = []
 
         end_date = date.today()
         start_date = end_date - timedelta(days=lookback_days)
-        history: list[dict[str, Any]] = []
-        try:
-            history = self.fetch_board_history(
+
+        with ThreadPoolExecutor(max_workers=3) as executor:
+            spot_future = executor.submit(self.fetch_board_spot, board_code)
+            constituents_future = executor.submit(self.fetch_board_constituents, board_code)
+            history_future = executor.submit(
+                self.fetch_board_history,
                 board_code,
                 start_date=start_date.strftime("%Y%m%d"),
                 end_date=end_date.strftime("%Y%m%d"),
             )
+
+        try:
+            spot = spot_future.result()
         except requests.RequestException as exc:
+            errors.append(f"spot_unavailable: {exc}")
+        except Exception as exc:
+            errors.append(f"spot_unavailable: {exc}")
+
+        try:
+            constituents = constituents_future.result()
+        except requests.RequestException as exc:
+            errors.append(f"constituents_unavailable: {exc}")
+        except Exception as exc:
+            errors.append(f"constituents_unavailable: {exc}")
+
+        try:
+            history = history_future.result()
+        except requests.RequestException as exc:
+            errors.append(f"history_unavailable: {exc}")
+        except Exception as exc:
             errors.append(f"history_unavailable: {exc}")
 
         ranked_by_amount = sorted(
@@ -422,12 +499,132 @@ class EastmoneyBoardClient:
             }
             if constituents:
                 snapshot["fund_link"] = build_fund_board_link(fund_snapshot, constituents)
+            self._attach_tushare_theme_context(snapshot, fund_snapshot, constituents, errors)
         return snapshot
+
+    def _attach_tushare_theme_context(
+        self,
+        snapshot: dict[str, Any],
+        fund_snapshot: FundSnapshot,
+        constituents: list[dict[str, Any]],
+        errors: list[str],
+    ) -> None:
+        entry = get_theme_registry_entry(fund_snapshot.code)
+        if entry is None or not has_tushare_credentials():
+            return
+
+        pro = init_tushare_pro()
+        today = date.today().strftime("%Y%m%d")
+        tushare_block: dict[str, Any] = {
+            "theme_name": entry.theme_name,
+            "board_code": entry.board_code,
+            "board_name": entry.board_name,
+        }
+
+        try:
+            concept_df = pro.moneyflow_cnt_ths(trade_date=today)
+            if entry.ths_concept_codes:
+                matched = concept_df[concept_df["ts_code"].astype(str).isin(entry.ths_concept_codes)]
+                if matched is not None and not matched.empty:
+                    row = matched.iloc[0]
+                    tushare_block["concept_flow"] = {
+                        "trade_date": str(row.get("trade_date") or ""),
+                        "ts_code": str(row.get("ts_code") or ""),
+                        "name": str(row.get("name") or ""),
+                        "pct_change": _to_float(row.get("pct_change")),
+                        "net_amount": _to_float(row.get("net_amount")),
+                        "lead_stock": str(row.get("lead_stock") or ""),
+                    }
+        except Exception as exc:
+            errors.append(f"tushare_concept_flow_unavailable: {exc}")
+
+        try:
+            industry_df = pro.moneyflow_ind_ths(trade_date=today)
+            if entry.ths_industry_keywords:
+                matched = industry_df[industry_df["industry"].astype(str).apply(lambda value: any(keyword in value for keyword in entry.ths_industry_keywords))]
+                if matched is not None and not matched.empty:
+                    row = matched.iloc[0]
+                    tushare_block["industry_flow"] = {
+                        "trade_date": str(row.get("trade_date") or ""),
+                        "ts_code": str(row.get("ts_code") or ""),
+                        "industry": str(row.get("industry") or ""),
+                        "pct_change": _to_float(row.get("pct_change")),
+                        "net_amount": _to_float(row.get("net_amount")),
+                        "lead_stock": str(row.get("lead_stock") or ""),
+                    }
+        except Exception as exc:
+            errors.append(f"tushare_industry_flow_unavailable: {exc}")
+
+        if entry.proxy_etf_code:
+            try:
+                etf_df = pro.fund_daily(ts_code=entry.proxy_etf_code, start_date=today, end_date=today)
+                if etf_df is not None and not etf_df.empty:
+                    row = etf_df.iloc[0]
+                    tushare_block["proxy_etf_flow"] = {
+                        "trade_date": str(row.get("trade_date") or ""),
+                        "ts_code": entry.proxy_etf_code,
+                        "name": entry.proxy_etf_name,
+                        "pct_chg": _to_float(row.get("pct_chg")),
+                        "vol": _to_float(row.get("vol")),
+                        "amount": _to_float(row.get("amount")),
+                    }
+            except Exception as exc:
+                errors.append(f"tushare_proxy_etf_unavailable: {exc}")
+
+        representative_limit = entry.representative_stock_limit
+        if representative_limit > 0 and constituents and fund_snapshot.top_holdings:
+            try:
+                candidate_codes = [holding.stock_code for holding in fund_snapshot.top_holdings[: max(5, representative_limit * 3)]]
+                stock_flow_rows: dict[str, dict[str, Any]] = {}
+                for stock_code in candidate_codes:
+                    market_suffix = ".SH" if stock_code.startswith("6") else ".SZ" if stock_code[:1] in {"0", "3"} else ""
+                    if not market_suffix:
+                        continue
+                    ts_code = f"{stock_code}{market_suffix}"
+                    stock_df = pro.moneyflow_ths(ts_code=ts_code, start_date=today, end_date=today)
+                    if stock_df is None or stock_df.empty:
+                        continue
+                    row = stock_df.iloc[0].to_dict()
+                    stock_flow_rows[stock_code] = row
+                representative = build_representative_stock_flow(
+                    fund_snapshot,
+                    constituents,
+                    stock_flow_rows=stock_flow_rows,
+                    limit=representative_limit,
+                )
+                if representative["items"]:
+                    tushare_block["representative_flow"] = representative
+            except Exception as exc:
+                errors.append(f"tushare_representative_flow_unavailable: {exc}")
+
+        snapshot["tushare_theme_context"] = tushare_block
 
     def _get_json(self, url: str, *, params: dict[str, str]) -> dict[str, Any]:
         response = self.session.get(url, params=params, timeout=self.timeout)
         response.raise_for_status()
         return response.json()
+
+    def _get_json_cached(
+        self,
+        url: str,
+        *,
+        params: dict[str, str],
+        ttl_seconds: int,
+        cache_key: str,
+    ) -> dict[str, Any]:
+        cache_path = self.cache_dir / f"{cache_key}-{_short_hash(url, params)}.json"
+        if ttl_seconds > 0 and cache_path.exists():
+            age_seconds = datetime.now().timestamp() - cache_path.stat().st_mtime
+            if age_seconds <= ttl_seconds:
+                return json.loads(cache_path.read_text(encoding="utf-8"))
+        payload = self._get_json(url, params=params)
+        cache_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        return payload
+
+
+def _short_hash(url: str, params: dict[str, str]) -> str:
+    raw = url + "?" + "&".join(f"{key}={params[key]}" for key in sorted(params))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:12]
 
 
 def format_board_snapshot(snapshot: dict[str, Any]) -> str:
@@ -503,6 +700,47 @@ def format_board_snapshot(snapshot: dict[str, Any]) -> str:
                 f" fund_weight={_format_pct(item['fund_weight_pct'])}"
                 f" board_pct={_format_pct(item['board_pct_change'])}"
                 f" amount={_format_yi(item['board_amount'])}"
+            )
+
+    if "tushare_theme_context" in snapshot:
+        ctx = snapshot["tushare_theme_context"]
+        lines.append("tushare_theme_context:")
+        lines.append(f"- theme={ctx.get('theme_name', '--')}")
+        concept_flow = ctx.get("concept_flow")
+        if concept_flow:
+            lines.append(
+                f"- 概念资金: {concept_flow.get('name', '--')} "
+                f"trade_date={concept_flow.get('trade_date', '--')} "
+                f"pct={_format_pct(concept_flow.get('pct_change'))} "
+                f"net={concept_flow.get('net_amount', 'n/a')}亿 "
+                f"lead={concept_flow.get('lead_stock', '--')}"
+            )
+        industry_flow = ctx.get("industry_flow")
+        if industry_flow:
+            lines.append(
+                f"- 行业资金: {industry_flow.get('industry', '--')} "
+                f"trade_date={industry_flow.get('trade_date', '--')} "
+                f"pct={_format_pct(industry_flow.get('pct_change'))} "
+                f"net={industry_flow.get('net_amount', 'n/a')}亿 "
+                f"lead={industry_flow.get('lead_stock', '--')}"
+            )
+        proxy_flow = ctx.get("proxy_etf_flow")
+        if proxy_flow:
+            lines.append(
+                f"- ETF代理: {proxy_flow.get('name', '--')}({proxy_flow.get('ts_code', '--')}) "
+                f"trade_date={proxy_flow.get('trade_date', '--')} "
+                f"pct={_format_pct(proxy_flow.get('pct_chg'))} "
+                f"amount={proxy_flow.get('amount', 'n/a')}"
+            )
+        representative = ctx.get("representative_flow", {})
+        items = representative.get("items", [])
+        for item in items[:5]:
+            lines.append(
+                f"- 代表股资金: {item['stock_code']} {item['stock_name']}"
+                f" fund_weight={_format_pct(item['fund_weight_pct'])}"
+                f" pct={_format_pct(item['pct_change'])}"
+                f" net={item['net_amount'] if item['net_amount'] is not None else 'n/a'}"
+                f" d5={item['net_d5_amount'] if item['net_d5_amount'] is not None else 'n/a'}"
             )
 
     if snapshot.get("errors"):
