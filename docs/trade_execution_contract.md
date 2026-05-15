@@ -44,6 +44,8 @@ Every tail-close execution report must include a per-fund primary/proxy matrix f
 
 For QDII products, domestic ETF proxies are execution-time proxies, not final NAV truth. Reports must label them as proxies when US-market realtime data is unavailable.
 
+QDII execution window rule: during A-share trading hours, `159941` and `159513` can only create observation signals. A buy-grade signal requires overseas Nasdaq/Nasdaq futures confirmation plus FX stability after the domestic close or a clearly labeled overseas-market data point.
+
 ## 2. Data Fallback Discipline
 
 Realtime source failure is not a decision by itself.
@@ -118,3 +120,31 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 For `025832`, the execution report must include `931994 电网设备主题` in the core evidence chain.
 
 If `931994` is unreachable but `560390` is available, the execution report must still include the missing `931994` row plus the usable `560390` proxy row, and the block stage should reflect the market/theme condition rather than pure `missing_key_data`.
+
+## 7. Decision Engine V2 Contract
+
+Every decision-grade briefing or tail-close execution report must classify the trade environment before emitting actions.
+
+Required states:
+
+| State | Label | Action gate |
+| --- | --- | --- |
+| `risk_on` | 可进攻 | staged risk add allowed if fund-level triggers pass |
+| `selective_attack` | 可选择进攻 | leaders or disciplined underweight sleeves only |
+| `defensive_only` | 可防守 | defensive adds or observation; no weak-theme averaging |
+| `reduce_only` | 只减不增 | no new equity/theme risk; observation or trim candidates only |
+| `halt_new_risk` | 全面停止 | plan-only or risk control |
+
+Every report must also include:
+
+- market stage: `上涨中继`, `顶部震荡`, `放量风险释放第1天`, `风险释放中段`, `缩量企稳窗口`, or equivalent coded stage
+- report confidence: high/medium/low plus evidence grade and decision limit
+- next-day action table for every current holding
+- trigger and invalidation conditions for every non-trivial action
+- cash profile: total planned capital, available cash, pending-order cash lock, recommended reserve percentage, deployable budget
+- trade cadence: `停止`, `网格`, `周定投`, or `单笔分批`
+- concrete MA5/MA10/MA20 and cost-line price triggers when quote history is available
+- persisted signal state from `state.db`: peak floating profit, consecutive cost-line break days, and consecutive loss-leading days
+- three-scenario tree: bearish follow-through, stabilization, bullish reversal
+
+Low confidence or D-grade evidence blocks aggressive actions. C-grade proxy evidence can support direction, but not large new risk.

@@ -4,8 +4,13 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from .analysis import PortfolioAnalyzer
+from .decision_engine import DecisionContext, build_decision_context
+from .ledger_db import load_signal_states_from_db, update_signal_states_from_reports
 from .models import (
+    ActionSignal,
     BroadMarketSnapshot,
+    CashProfile,
+    FundSignalState,
     FundSnapshot,
     LedgerPosition,
     PendingOrder,
@@ -25,6 +30,9 @@ def build_briefing_enhancement(
     *,
     pending_orders: list[PendingOrder] | tuple[PendingOrder, ...] = (),
     target_profiles: list[TargetProfile] | tuple[TargetProfile, ...] = (),
+    total_plan_amount: float | None = None,
+    available_cash: float | None = None,
+    state_db_path: str | None = None,
 ) -> BriefingEnhancement:
     expected_positions = positions_with_pending_orders(positions, list(pending_orders), snapshots) if pending_orders else list(positions)
     confirmed_report = PortfolioAnalyzer().analyze(positions, snapshots, ledger_path="briefing_enhancement")
@@ -46,10 +54,20 @@ def build_briefing_enhancement(
     warnings.extend(metric_warnings)
     qdii_market = collect_qdii_market_snapshot([item.fund_code for item in positions])
     warnings.extend(qdii_market.warnings)
+    signal_states: dict[str, FundSignalState] = {}
+    if state_db_path:
+        try:
+            signal_states = load_signal_states_from_db(state_db_path)
+        except Exception as exc:  # pragma: no cover - sqlite state must never block briefing
+            warnings.append(f"signal_state_unavailable:{_compact_error(exc)}")
     return BriefingEnhancement(
         pending_orders=tuple(pending_orders),
         target_profiles=tuple(target_profiles),
         expected_positions=tuple(expected_positions),
+        total_plan_amount=total_plan_amount,
+        available_cash=available_cash,
+        state_db_path=state_db_path,
+        signal_states=signal_states,
         primary_quotes=primary_quotes,
         proxy_quotes=proxy_quotes,
         quote_metrics=quote_metrics,
@@ -63,6 +81,10 @@ class BriefingEnhancement:
     pending_orders: tuple[PendingOrder, ...] = ()
     target_profiles: tuple[TargetProfile, ...] = ()
     expected_positions: tuple[LedgerPosition, ...] = ()
+    total_plan_amount: float | None = None
+    available_cash: float | None = None
+    state_db_path: str | None = None
+    signal_states: dict[str, FundSignalState] | None = None
     primary_quotes: dict[str, object] | None = None
     proxy_quotes: dict[str, object] | None = None
     quote_metrics: dict[str, QuotePositionMetrics] | None = None
@@ -90,6 +112,7 @@ def render_daily_briefing(
     primary_quotes = enhancement.primary_quotes or {}
     proxy_quotes = enhancement.proxy_quotes or {}
     quote_metrics = enhancement.quote_metrics or {}
+    pending_buy_total = sum(item.pending_buy_amount for item in enhancement.pending_orders)
 
     rows = []
     for position in positions:
@@ -102,6 +125,7 @@ def render_daily_briefing(
     )
 
     daily_pnl = _build_daily_pnl(positions, snapshots)
+    daily_pnl_by_code = {str(item["fund_code"]): float(item["daily_pnl"]) for item in daily_pnl}
     total_daily_pnl = sum(item["daily_pnl"] for item in daily_pnl)
     total_cost = sum(item.cost_amount for item in positions)
     confirmed_cost = confirmed_report.total_cost
@@ -109,14 +133,63 @@ def render_daily_briefing(
     expected_cost = expected_report.total_cost
     expected_value = expected_report.total_value
     previous_value = confirmed_value - total_daily_pnl
+    evidence_grades = _evidence_grades_for_reports(confirmed_report.positions, primary_quotes, proxy_quotes)
+    decision_context = build_decision_context(
+        positions=positions,
+        confirmed_report=confirmed_report,
+        snapshots=snapshots,
+        market_snapshot=market_snapshot,
+        primary_quotes=primary_quotes,
+        proxy_quotes=proxy_quotes,
+        quote_metrics=quote_metrics,
+        qdii_market=enhancement.qdii_market,
+        target_by_code=target_by_code,
+        evidence_grades=evidence_grades,
+        pending_buy_total=pending_buy_total,
+        total_plan_amount=enhancement.total_plan_amount,
+        available_cash=enhancement.available_cash,
+        signal_states=enhancement.signal_states or {},
+    )
+    if enhancement.state_db_path:
+        try:
+            update_signal_states_from_reports(
+                confirmed_report.positions,
+                daily_pnl_by_code=daily_pnl_by_code,
+                confirmed_nav_by_code={
+                    code: snapshot.latest_nav
+                    for code, snapshot in snapshots.items()
+                },
+                db_path=enhancement.state_db_path,
+                as_of=datetime.now(),
+            )
+        except Exception as exc:  # pragma: no cover - state persistence is best-effort for reports
+            enhancement = BriefingEnhancement(
+                pending_orders=enhancement.pending_orders,
+                target_profiles=enhancement.target_profiles,
+                expected_positions=enhancement.expected_positions,
+                total_plan_amount=enhancement.total_plan_amount,
+                available_cash=enhancement.available_cash,
+                state_db_path=enhancement.state_db_path,
+                signal_states=enhancement.signal_states,
+                primary_quotes=enhancement.primary_quotes,
+                proxy_quotes=enhancement.proxy_quotes,
+                quote_metrics=enhancement.quote_metrics,
+                qdii_market=enhancement.qdii_market,
+                warnings=tuple(list(enhancement.warnings) + [f"signal_state_write_failed:{_compact_error(exc)}"]),
+            )
 
     lines: list[str] = []
     lines.append("# 基金每日简报")
     lines.append("")
     lines.append(f"- 生成时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     lines.append(f"- 数据来源：`{source_name}`")
-    lines.append("- 简报等级：增强版，包含组合归因、主口径矩阵、成本线、仓位纪律、风险暴露、趋势量能。")
+    lines.append("- 简报等级：决策增强版，包含环境评级、阶段判断、动作表、情景树、组合归因、主口径矩阵、成本线、仓位纪律、风险暴露、趋势量能。")
     lines.append("")
+    _append_decision_summary(lines, decision_context, confirmed_report, total_daily_pnl, daily_pnl)
+    _append_cash_profile(lines, decision_context.cash_profile)
+    _append_next_day_action_table(lines, decision_context.action_signals)
+    _append_scenario_tree(lines, decision_context)
+    _append_report_confidence(lines, decision_context)
     if market_snapshot is not None:
         _append_market_snapshot(lines, market_snapshot)
 
@@ -124,7 +197,7 @@ def render_daily_briefing(
     lines.append("")
     lines.append(f"- 已确认总成本：{confirmed_cost:.2f} 元")
     lines.append(f"- 已确认估算市值：{confirmed_value:.2f} 元")
-    lines.append(f"- 待确认买入：{sum(item.pending_buy_amount for item in enhancement.pending_orders):.2f} 元，笔数 {len(enhancement.pending_orders)}")
+    lines.append(f"- 待确认买入：{pending_buy_total:.2f} 元，笔数 {len(enhancement.pending_orders)}")
     lines.append(f"- 确认后预估总成本：{expected_cost:.2f} 元")
     lines.append(f"- 确认后预估总市值：{expected_value:.2f} 元")
     lines.append(f"- 今日组合估算盈亏：{total_daily_pnl:+.2f} 元，占已确认成本 {_fmt_pct((total_daily_pnl / total_cost * 100) if total_cost else None)}")
@@ -172,7 +245,7 @@ def render_daily_briefing(
         primary_text = "缺失"
         if primary_quote is not None:
             primary_text = f"{_fmt_pct(getattr(primary_quote, 'pct_change', None))} / {_fmt_amount_yi(getattr(primary_quote, 'amount_yuan', None))}"
-        grade = _evidence_grade(entry, primary_quote, proxy_quote, report.fund_type)
+        grade = evidence_grades.get(report.fund_code) or _evidence_grade(entry, primary_quote, proxy_quote, report.fund_type)
         lines.append(
             "| "
             f"{report.fund_code} {report.fund_name} | {primary_name}({primary_code}) | {primary_text} | {proxy_text} | "
@@ -320,9 +393,120 @@ def render_daily_briefing(
     return "\n".join(lines)
 
 
+def _append_decision_summary(
+    lines: list[str],
+    context: DecisionContext,
+    confirmed_report,
+    total_daily_pnl: float,
+    daily_pnl: list[dict[str, object]],
+) -> None:
+    highest_risk = _highest_risk_signal(context.action_signals)
+    action_summary = _portfolio_action_summary(context)
+    do_not_do = _do_not_do_summary(context)
+    loss_driver = _largest_daily_loss_driver(daily_pnl)
+    lines.append("## 决策摘要")
+    lines.append("")
+    lines.append(f"- 今日结论：{context.environment.label_cn}（{context.environment.state}），{action_summary}")
+    lines.append(f"- 市场阶段：{context.stage.label_cn}（{context.stage.stage}）")
+    lines.append(f"- 组合动作：{_fmt_daily_pnl_text(total_daily_pnl)}；{_portfolio_action_detail(context)}")
+    if highest_risk is not None:
+        lines.append(f"- 最高风险袖子：{highest_risk.fund_code} {highest_risk.fund_name}，动作信号 `{highest_risk.action}`，原因：{highest_risk.rationale}")
+    if loss_driver is not None:
+        report = next((item for item in confirmed_report.positions if item.fund_code == loss_driver["fund_code"]), None)
+        weight_text = _fmt_pct(report.weight * 100) if report is not None else "--"
+        lines.append(
+            f"- 今日主要拖累：{loss_driver['fund_code']} {loss_driver['fund_name']}，"
+            f"今日估算盈亏 {float(loss_driver['daily_pnl']):+.2f} 元，当前权重 {weight_text}"
+        )
+    lines.append(f"- 最高置信动作：{_highest_confidence_action(context.action_signals)}")
+    lines.append(f"- 禁止动作：{do_not_do}")
+    lines.append(f"- 报告置信度：{_confidence_label(context.confidence.level)}；决策边界：{context.confidence.decision_limit}")
+    if context.environment.reasons:
+        lines.append("- 核心依据：" + "；".join(context.environment.reasons[:4]))
+    lines.append("")
+
+
+def _append_cash_profile(lines: list[str], cash: CashProfile) -> None:
+    lines.append("## 现金与部署预算")
+    lines.append("")
+    lines.append(f"- 总计划资金：{_fmt_money(cash.total_plan_amount)}")
+    lines.append(f"- 可用现金：{_fmt_money(cash.available_cash)}")
+    lines.append(f"- 待确认买入占用：{_fmt_money(cash.pending_buy_total)}")
+    lines.append(f"- 扣除待确认后的现金：{_fmt_money(cash.expected_cash)}")
+    lines.append(f"- 当前环境建议现金保留：{_fmt_pct(cash.recommended_reserve_pct * 100 if cash.recommended_reserve_pct is not None else None)} / {_fmt_money(cash.recommended_reserve_amount)}")
+    lines.append(f"- 可部署预算：{_fmt_money(cash.deployment_budget)}")
+    if cash.cash_usage_pct is not None:
+        lines.append(f"- 计划资金已使用：{_fmt_pct(cash.cash_usage_pct)}")
+    if cash.warning:
+        lines.append(f"- 现金模型告警：{cash.warning}")
+    lines.append("")
+
+
+def _append_next_day_action_table(lines: list[str], signals: tuple[ActionSignal, ...]) -> None:
+    lines.append("## 明日动作表")
+    lines.append("")
+    lines.append("| 基金 | 当前信号 | 动作 | 交易节奏 | 价格条件 | 触发条件 | 执行约束 | 取消/失效条件 | 置信度 |")
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    for signal in signals:
+        lines.append(
+            "| "
+            f"{signal.fund_code} {signal.fund_name} | "
+            f"{signal.current_signal or '--'} | "
+            f"{_action_label(signal.action)} / {signal.urgency} | "
+            f"{signal.trade_cadence} | "
+            f"{_format_price_triggers(signal)} | "
+            f"{_join_limited(signal.trigger_conditions)} | "
+            f"{_join_limited(_signal_constraints(signal), limit=2)} | "
+            f"{_join_limited(signal.invalidation_conditions)} | "
+            f"{_confidence_label(signal.confidence)} / {signal.evidence_grade} |"
+        )
+    lines.append("")
+
+
+def _append_scenario_tree(lines: list[str], context: DecisionContext) -> None:
+    lines.append("## 三情景决策树")
+    lines.append("")
+    lines.append("| 情景 | 盘面条件 | 组合动作 | 标的动作 | 禁止事项 |")
+    lines.append("| --- | --- | --- | --- | --- |")
+    for scenario in context.scenarios:
+        lines.append(
+            "| "
+            f"{scenario.label_cn} | {scenario.market_condition} | {scenario.portfolio_action} | "
+            f"{_join_limited(scenario.fund_actions, empty='逐只按明日动作表执行')} | "
+            f"{_join_limited(scenario.do_not_do)} |"
+        )
+    lines.append("")
+
+
+def _append_report_confidence(lines: list[str], context: DecisionContext) -> None:
+    lines.append("## 报告置信度")
+    lines.append("")
+    lines.append(f"- 置信度：{_confidence_label(context.confidence.level)}")
+    lines.append(f"- 综合证据等级：{context.confidence.evidence_grade}")
+    lines.append(f"- 决策限制：{context.confidence.decision_limit}")
+    lines.append(f"- 解释：{context.confidence.explanation}")
+    if context.confidence.missing_fields:
+        lines.append("- 缺失字段：" + "；".join(context.confidence.missing_fields))
+    if context.confidence.degraded_sources:
+        lines.append("- 降级数据：" + "；".join(context.confidence.degraded_sources[:6]))
+    lines.append("")
+
+
 def _append_market_snapshot(lines: list[str], market_snapshot: BroadMarketSnapshot) -> None:
     lines.append("## 市场快照")
     lines.append("")
+    if market_snapshot.environment is not None:
+        env = market_snapshot.environment
+        lines.append(
+            f"- 交易环境评级: {env.label_cn} / {env.state}，综合分 {env.score}，"
+            f"流动性 {env.liquidity_score}，情绪 {env.sentiment_score}，趋势 {env.trend_score}，资金 {env.flow_score if env.flow_score is not None else '--'}，置信度 {_confidence_label(env.confidence)}"
+        )
+        lines.append(f"- 环境允许动作: {', '.join(env.allowed_actions) or '--'}；禁止动作: {', '.join(env.blocked_actions) or '--'}")
+    if market_snapshot.stage is not None:
+        stage = market_snapshot.stage
+        lines.append(
+            f"- 市场阶段: {stage.label_cn} / {stage.stage}；下一确认条件: {', '.join(stage.next_confirmation_needed) or '--'}"
+        )
     for label in ("上证", "深成", "创业板", "沪深300", "科创50", "中证1000"):
         quote = market_snapshot.indices.get(label)
         if quote is None:
@@ -389,6 +573,119 @@ def _build_daily_pnl(positions: list[LedgerPosition], snapshots: dict[str, FundS
             }
         )
     return rows
+
+
+def _evidence_grades_for_reports(reports, primary_quotes: dict[str, object], proxy_quotes: dict[str, object]) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for report in reports:
+        entry = get_theme_registry_entry(report.fund_code)
+        if entry is None:
+            continue
+        result[report.fund_code] = _evidence_grade(
+            entry,
+            primary_quotes.get(report.fund_code),
+            proxy_quotes.get(report.fund_code),
+            report.fund_type,
+        )
+    return result
+
+
+def _portfolio_action_summary(context: DecisionContext) -> str:
+    state = context.environment.state
+    if state == "risk_on":
+        return "允许分批进攻"
+    if state == "selective_attack":
+        return "只允许选择性进攻"
+    if state == "defensive_only":
+        return "只做防守和观察"
+    if state == "reduce_only":
+        return "只减不增"
+    return "全面停止新增风险"
+
+
+def _portfolio_action_detail(context: DecisionContext) -> str:
+    if context.environment.state in {"reduce_only", "halt_new_risk"}:
+        return "不新增权益/主题仓位，只处理风险控制和观察"
+    if context.environment.state == "defensive_only":
+        return "防守优先，主题仓位只等触发条件"
+    if context.environment.state == "selective_attack":
+        return "只给强势、低配且证据完整的袖子分批"
+    return "允许按目标和趋势分批部署"
+
+
+def _do_not_do_summary(context: DecisionContext) -> str:
+    blocked = list(context.environment.blocked_actions)
+    if not blocked:
+        return "不突破目标纪律，不忽略数据置信度"
+    mapping = {
+        "new_equity_buy": "不新增权益仓",
+        "new_theme_buy": "不新加主题仓",
+        "weak_theme_averaging": "不摊平弱主题",
+        "lump_sum_equity_buy": "不单笔大额买权益",
+        "all_new_buy": "不做任何新增买入",
+    }
+    return "；".join(mapping.get(item, item) for item in blocked[:5])
+
+
+def _highest_risk_signal(signals: tuple[ActionSignal, ...]) -> ActionSignal | None:
+    order = {"reduce_required": 5, "trim_candidate": 4, "add_blocked": 3, "watch": 2, "hold": 1, "add_allowed": 0}
+    if not signals:
+        return None
+    return sorted(signals, key=lambda item: (order.get(item.action, 1), item.current_weight or 0.0), reverse=True)[0]
+
+
+def _highest_confidence_action(signals: tuple[ActionSignal, ...]) -> str:
+    order = {"high": 3, "medium": 2, "low": 1}
+    actionable = [item for item in signals if item.action not in {"hold"}]
+    pool = actionable or list(signals)
+    if not pool:
+        return "无"
+    selected = sorted(pool, key=lambda item: (order.get(item.confidence, 0), item.current_weight or 0.0), reverse=True)[0]
+    return f"{selected.fund_code} {selected.fund_name}: {_action_label(selected.action)}"
+
+
+def _largest_daily_loss_driver(daily_pnl: list[dict[str, object]]) -> dict[str, object] | None:
+    negative = [item for item in daily_pnl if float(item.get("daily_pnl") or 0.0) < 0]
+    if not negative:
+        return None
+    return sorted(negative, key=lambda item: abs(float(item.get("daily_pnl") or 0.0)), reverse=True)[0]
+
+
+def _fmt_daily_pnl_text(value: float) -> str:
+    if value < 0:
+        return f"今日估算亏损 {value:.2f} 元"
+    if value > 0:
+        return f"今日估算盈利 +{value:.2f} 元"
+    return "今日估算盈亏接近0"
+
+
+def _action_label(action: str) -> str:
+    mapping = {
+        "no_action": "无操作",
+        "hold": "持有",
+        "watch": "观察",
+        "add_allowed": "允许加仓",
+        "add_blocked": "禁止加仓",
+        "trim_candidate": "减仓候选",
+        "reduce_required": "需要减仓",
+        "exit_candidate": "退出候选",
+    }
+    return mapping.get(action, action)
+
+
+def _confidence_label(value: str) -> str:
+    mapping = {"high": "高", "medium": "中", "low": "低"}
+    return mapping.get(value, value)
+
+
+def _join_limited(values, *, limit: int = 3, empty: str = "--") -> str:
+    items = [str(item) for item in values if str(item)]
+    if not items:
+        return empty
+    text = "；".join(items[:limit])
+    if len(items) > limit:
+        text += f"；另{len(items) - limit}项"
+    return text
 
 
 def _pending_by_code(orders: tuple[PendingOrder, ...]) -> dict[str, float]:
@@ -481,10 +778,16 @@ def _risk_exposure(reports) -> dict[str, float]:
 def _trend_position(metrics: QuotePositionMetrics | None) -> str:
     if metrics is None:
         return "历史缺失"
+    extra = ""
+    if metrics.momentum_state:
+        extra = f"，动量={metrics.momentum_state}"
+    if metrics.rsi14 is not None:
+        extra += f"，RSI14={metrics.rsi14:.1f}"
     return (
         f"距MA5 {_fmt_pct(metrics.distance_to_ma5_pct)}，"
         f"距MA10 {_fmt_pct(metrics.distance_to_ma10_pct)}，"
         f"距MA20 {_fmt_pct(metrics.distance_to_ma20_pct)}"
+        f"{extra}"
     )
 
 
@@ -520,7 +823,31 @@ def _volume_position(metrics: QuotePositionMetrics | None) -> str:
         meaning = "放量上涨，承接改善"
     else:
         meaning = f"{volume_state}{direction}"
-    return f"成交额较5日均额 {amount_text}，{meaning}"
+    streak = ""
+    if metrics.consecutive_down_days >= 2:
+        streak = f"，连续下跌{metrics.consecutive_down_days}日"
+    elif metrics.consecutive_up_days >= 2:
+        streak = f"，连续上涨{metrics.consecutive_up_days}日"
+    return f"成交额较5日均额 {amount_text}，{meaning}{streak}"
+
+
+def _format_price_triggers(signal: ActionSignal) -> str:
+    if not signal.price_triggers:
+        return "--"
+    values = []
+    for trigger in signal.price_triggers[:3]:
+        price_text = _fmt_float(trigger.price)
+        values.append(f"{trigger.label}{trigger.operator}{price_text}({trigger.action})")
+    if len(signal.price_triggers) > 3:
+        values.append(f"另{len(signal.price_triggers) - 3}项")
+    return "；".join(values)
+
+
+def _signal_constraints(signal: ActionSignal) -> tuple[str, ...]:
+    values = list(signal.execution_constraints)
+    if signal.qdii_execution_window:
+        values.insert(0, signal.qdii_execution_window)
+    return tuple(dict.fromkeys(values))
 
 
 def _evidence_grade(entry, primary_quote: object | None, proxy_quote: object | None, fund_type: str) -> str:
@@ -596,6 +923,12 @@ def _fmt_amount_yi(value: float | None) -> str:
     if value is None:
         return "--"
     return f"{value / 1e8:.2f}亿"
+
+
+def _fmt_money(value: float | None) -> str:
+    if value is None:
+        return "--"
+    return f"{value:.2f} 元"
 
 
 def _distance_pct(value: float | None, base: float | None) -> float | None:

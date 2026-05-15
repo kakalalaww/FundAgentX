@@ -74,6 +74,7 @@ def build_quote_position_metrics(
     *,
     symbol: str,
     name: str,
+    benchmark_rows: list[dict[str, float | str]] | None = None,
 ) -> QuotePositionMetrics:
     latest = rows[-1]
     latest_close = _as_float(latest.get("close"))
@@ -97,6 +98,9 @@ def build_quote_position_metrics(
         sorted_changes = sorted(recent_pct_changes)
         rank = 1 + sorted_changes.index(today_pct)
 
+    alpha = build_relative_alpha(rows, benchmark_rows) if benchmark_rows else {}
+    alpha20 = alpha.get(20)
+    alpha60 = alpha.get(60)
     return QuotePositionMetrics(
         symbol=symbol,
         name=name,
@@ -115,8 +119,49 @@ def build_quote_position_metrics(
         distance_to_20d_low_pct=_distance_pct(latest_close, low_20d),
         amount_vs_5d_pct=(amount_today / avg_amount_5d - 1.0) * 100.0 if amount_today is not None and avg_amount_5d else None,
         pct_change_rank_20d=rank,
+        consecutive_up_days=_consecutive_days(pct_changes, positive=True),
+        consecutive_down_days=_consecutive_days(pct_changes, positive=False),
+        rsi14=_rsi(pct_changes[-14:]),
+        momentum_state=_momentum_state(
+            latest_pct=today_pct,
+            distance_to_ma5=_distance_pct(latest_close, ma5),
+            distance_to_ma10=_distance_pct(latest_close, ma10),
+            distance_to_ma20=_distance_pct(latest_close, ma20),
+            rsi14=_rsi(pct_changes[-14:]),
+        ),
+        negative_alpha_20d_pct=alpha20 if alpha20 is not None and alpha20 < 0 else None,
+        relative_alpha_20d_pct=alpha20,
+        relative_alpha_60d_pct=alpha60,
+        relative_alpha_state=_relative_alpha_state(alpha20, alpha60, benchmark_rows is not None),
         sample_size=len(recent_pct_changes),
     )
+
+
+def build_relative_alpha(
+    subject_rows: list[dict[str, float | str]],
+    benchmark_rows: list[dict[str, float | str]] | None,
+    *,
+    windows: tuple[int, ...] = (20, 60),
+) -> dict[int, float | None]:
+    if not benchmark_rows:
+        return {window: None for window in windows}
+    subject_by_date = {str(row.get("date")): row for row in subject_rows if row.get("date")}
+    benchmark_by_date = {str(row.get("date")): row for row in benchmark_rows if row.get("date")}
+    common_dates = sorted(set(subject_by_date).intersection(benchmark_by_date))
+    result: dict[int, float | None] = {}
+    for window in windows:
+        if len(common_dates) < window + 1:
+            result[window] = None
+            continue
+        start_date = common_dates[-window - 1]
+        end_date = common_dates[-1]
+        subject_return = _period_return_pct(subject_by_date[start_date], subject_by_date[end_date])
+        benchmark_return = _period_return_pct(benchmark_by_date[start_date], benchmark_by_date[end_date])
+        if subject_return is None or benchmark_return is None:
+            result[window] = None
+        else:
+            result[window] = subject_return - benchmark_return
+    return result
 
 
 def _parse_kline_row(raw: str) -> dict[str, float | str] | None:
@@ -143,6 +188,81 @@ def _average(values: list[float | None]) -> float | None:
     if not clean:
         return None
     return sum(clean) / len(clean)
+
+
+def _consecutive_days(values: list[float | None], *, positive: bool) -> int:
+    count = 0
+    for value in reversed(values):
+        if value is None or value == 0:
+            break
+        if positive and value > 0:
+            count += 1
+            continue
+        if not positive and value < 0:
+            count += 1
+            continue
+        break
+    return count
+
+
+def _rsi(values: list[float | None]) -> float | None:
+    clean = [value for value in values if value is not None]
+    if len(clean) < 2:
+        return None
+    gains = [max(value, 0.0) for value in clean]
+    losses = [abs(min(value, 0.0)) for value in clean]
+    avg_gain = sum(gains) / len(gains)
+    avg_loss = sum(losses) / len(losses)
+    if avg_loss == 0:
+        return 100.0 if avg_gain > 0 else 50.0
+    rs = avg_gain / avg_loss
+    return 100.0 - 100.0 / (1.0 + rs)
+
+
+def _momentum_state(
+    *,
+    latest_pct: float | None,
+    distance_to_ma5: float | None,
+    distance_to_ma10: float | None,
+    distance_to_ma20: float | None,
+    rsi14: float | None,
+) -> str:
+    if latest_pct is None:
+        return "unknown"
+    if distance_to_ma5 is not None and distance_to_ma10 is not None and distance_to_ma5 >= 0 and distance_to_ma10 >= 0 and latest_pct > 0:
+        return "trend_continuation"
+    if distance_to_ma5 is not None and distance_to_ma10 is not None and distance_to_ma5 < 0 and distance_to_ma10 < 0 and latest_pct < 0:
+        return "trend_weakening"
+    if rsi14 is not None and rsi14 <= 30 and latest_pct < 0:
+        return "oversold_watch"
+    if rsi14 is not None and rsi14 >= 70 and latest_pct <= 0:
+        return "high_level_chop"
+    if distance_to_ma20 is not None and distance_to_ma20 < 0:
+        return "below_medium_trend"
+    return "mixed"
+
+
+def _period_return_pct(start_row: dict[str, float | str], end_row: dict[str, float | str]) -> float | None:
+    start_close = _as_float(start_row.get("close"))
+    end_close = _as_float(end_row.get("close"))
+    if start_close in (None, 0.0) or end_close is None:
+        return None
+    return (end_close / start_close - 1.0) * 100.0
+
+
+def _relative_alpha_state(alpha20: float | None, alpha60: float | None, benchmark_available: bool) -> str:
+    if not benchmark_available:
+        return "benchmark_unavailable"
+    values = [value for value in (alpha20, alpha60) if value is not None]
+    if not values:
+        return "insufficient_history"
+    if alpha20 is not None and alpha20 <= -5.0:
+        return "negative_alpha_watch"
+    if alpha20 is not None and alpha60 is not None and alpha20 > 0 and alpha60 > 0:
+        return "positive_alpha"
+    if alpha20 is not None and alpha20 < 0:
+        return "mild_negative_alpha"
+    return "neutral_alpha"
 
 
 def _distance_pct(value: float | None, base: float | None) -> float | None:

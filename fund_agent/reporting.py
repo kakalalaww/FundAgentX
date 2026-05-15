@@ -88,6 +88,9 @@ def write_execution_observability_report(result: Any, output_dir: str | Path) ->
             "structure_is_crowded": result.observability.structure_is_crowded,
             "dominant_theme_weak": result.observability.dominant_theme_weak,
             "used_generated_targets": result.observability.used_generated_targets,
+            "market_environment_state": result.observability.market_environment_state,
+            "market_stage": result.observability.market_stage,
+            "report_confidence": result.observability.report_confidence,
             "key_metrics": dict(result.observability.key_metrics),
         },
     }

@@ -34,6 +34,11 @@ Use this local skill when the goal is an operational briefing for the current ho
 6. If the real goal is same-day tail-close execution rather than a generic briefing, switch immediately to:
    - `python -m fund_agent trade-execution --ledger <path> --pending-orders <path> --targets <path> --simulate-time 14:52 --fast`
 7. Before summarizing to the user, verify the generated briefing contains these mandatory sections:
+   - `决策摘要`: one-line verdict, environment rating, stage, portfolio action, highest-risk sleeve, do-not-do list, report confidence.
+   - `现金与部署预算`: total planned capital, available cash, pending-order cash lock, recommended reserve ratio, deployable budget.
+   - `明日动作表`: every held fund, current signal, action, trade cadence, concrete price trigger, execution constraint, invalidation, confidence.
+   - `三情景决策树`: bearish follow-through, stabilization, bullish reversal.
+   - `报告置信度`: high/medium/low, evidence grade, decision limit, missing/degraded data.
    - `组合层总览`: confirmed total cost/value, pending buy total, expected cost/value, daily portfolio PnL, daily portfolio return, daily PnL as confirmed cost percentage.
    - `今日损益归因`: every held fund, estimated daily return, estimated daily PnL, net contribution, loss-only contribution, current weight, cost-line status.
    - `主口径与趋势量能矩阵`: every held fund's primary quote, proxy quote, primary return/amount, MA5/MA10/MA20 distance, 20-day high/low distance, 20-day move rank, amount vs 5-day average, evidence grade.
@@ -67,11 +72,17 @@ Use this local skill when the goal is an operational briefing for the current ho
 ## Hard Rules
 
 - Do not answer a current-holdings performance question from fund estimate rows alone.
+- Do not treat a briefing as decision-grade unless it includes environment rating, stage, action table, scenario tree, and confidence.
+- Low-confidence data can only produce conservative or plan-only output.
+- Missing cash inputs must be marked as `cash_unknown`; do not treat underweight sleeves as buyable without available-cash and reserve-budget context.
+- Persist signal state in `state.db` when available: peak floating profit, consecutive cost-line break days, and consecutive loss-leading days must affect next-day action signals.
+- Action tables must include concrete MA/cost-line price triggers when quote history exists.
 - Do not use `BK0457`, `电力设备`, `智能电网`, or any concept/industry board as the primary for `025832`; the primary is `931994 电网设备主题`.
 - Board or concept data is auxiliary evidence only.
 - Cost-line language must distinguish confirmed NAV and intraday estimate. Do not call a position "confirmed below cost" when only the intraday estimate is below cost.
 - Cost-line break status must identify confirmed first break, confirmed consecutive break, intraday estimated first break, intraday estimated re-break, or near-cost-line chop when the data supports it.
 - If QDII overnight index, FX, IOPV, or premium/discount data is unavailable, list it as a required supplemental check instead of pretending the A-share proxy is final NAV.
+- QDII A-share proxy during A-share hours is observe-only; buy grade requires overseas-market confirmation.
 - If a mandatory section is absent from the generated report, treat that as a tooling defect to fix before presenting the report as complete.
 
 ## References

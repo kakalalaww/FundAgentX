@@ -83,6 +83,11 @@ class BriefingRenderTest(unittest.TestCase):
         )
 
         self.assertIn("## 市场快照", text)
+        self.assertIn("## 决策摘要", text)
+        self.assertIn("## 现金与部署预算", text)
+        self.assertIn("## 明日动作表", text)
+        self.assertIn("## 三情景决策树", text)
+        self.assertIn("## 报告置信度", text)
         self.assertIn("两市成交额", text)
         self.assertIn("全市场涨跌家数", text)
         self.assertIn("主力资金面", text)
@@ -211,6 +216,16 @@ class BriefingRenderTest(unittest.TestCase):
             enhancement=enhancement,
         )
 
+        self.assertIn("## 决策摘要", text)
+        self.assertIn("## 现金与部署预算", text)
+        self.assertIn("## 明日动作表", text)
+        self.assertIn("交易节奏", text)
+        self.assertIn("价格条件", text)
+        self.assertIn("## 三情景决策树", text)
+        self.assertIn("## 报告置信度", text)
+        self.assertIn("025832 天弘中证电网设备主题指数A", text)
+        self.assertIn("减仓候选", text)
+        self.assertIn("全面停止", text)
         self.assertIn("## 组合层总览", text)
         self.assertIn("今日组合估算涨跌幅", text)
         self.assertIn("## 今日损益归因", text)

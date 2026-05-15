@@ -113,6 +113,14 @@ class QuotePositionMetrics:
     distance_to_20d_low_pct: float | None = None
     amount_vs_5d_pct: float | None = None
     pct_change_rank_20d: int | None = None
+    consecutive_up_days: int = 0
+    consecutive_down_days: int = 0
+    rsi14: float | None = None
+    momentum_state: str = ""
+    negative_alpha_20d_pct: float | None = None
+    relative_alpha_20d_pct: float | None = None
+    relative_alpha_60d_pct: float | None = None
+    relative_alpha_state: str = ""
     sample_size: int = 0
     warning: str = ""
 
@@ -159,6 +167,112 @@ class TacticalSignal:
 
 
 @dataclass(frozen=True)
+class MarketEnvironmentRating:
+    state: str
+    label_cn: str
+    score: int
+    liquidity_score: int
+    sentiment_score: int
+    trend_score: int
+    flow_score: int | None = None
+    confidence: str = "medium"
+    reasons: tuple[str, ...] = ()
+    blocked_actions: tuple[str, ...] = ()
+    allowed_actions: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class MarketStage:
+    stage: str
+    label_cn: str
+    day_count: int | None = None
+    basis: tuple[str, ...] = ()
+    next_confirmation_needed: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class ReportConfidence:
+    level: str
+    evidence_grade: str
+    missing_fields: tuple[str, ...] = ()
+    degraded_sources: tuple[str, ...] = ()
+    decision_limit: str = "normal"
+    explanation: str = ""
+
+
+@dataclass(frozen=True)
+class CashProfile:
+    total_plan_amount: float | None = None
+    available_cash: float | None = None
+    pending_buy_total: float = 0.0
+    expected_cash: float | None = None
+    recommended_reserve_pct: float | None = None
+    recommended_reserve_amount: float | None = None
+    deployment_budget: float | None = None
+    cash_usage_pct: float | None = None
+    source: str = "unknown"
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class FundSignalState:
+    fund_code: str
+    peak_pnl_pct: float | None = None
+    peak_pnl_amount: float | None = None
+    consecutive_cost_break_days: int = 0
+    consecutive_loss_leader_days: int = 0
+    last_nav: float | None = None
+    last_pnl_pct: float | None = None
+    last_daily_pnl: float | None = None
+    last_updated: datetime | None = None
+    payload: dict[str, object] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PriceTrigger:
+    label: str
+    trigger_type: str
+    operator: str
+    price: float | None = None
+    reference: str = ""
+    action: str = ""
+    note: str = ""
+
+
+@dataclass(frozen=True)
+class ActionSignal:
+    fund_code: str
+    fund_name: str
+    action: str
+    urgency: str = "none"
+    current_signal: str = ""
+    trigger_conditions: tuple[str, ...] = ()
+    invalidation_conditions: tuple[str, ...] = ()
+    execution_constraints: tuple[str, ...] = ()
+    price_triggers: tuple[PriceTrigger, ...] = ()
+    trade_cadence: str = "停止"
+    qdii_execution_window: str = ""
+    evidence_grade: str = "B"
+    confidence: str = "medium"
+    rationale: str = ""
+    current_weight: float | None = None
+    target_weight: float | None = None
+    target_drift: float | None = None
+    cost_line_distance_pct: float | None = None
+    persistent_state: FundSignalState | None = None
+
+
+@dataclass(frozen=True)
+class ScenarioAction:
+    scenario: str
+    label_cn: str
+    market_condition: str
+    portfolio_action: str
+    fund_actions: tuple[str, ...] = ()
+    do_not_do: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class StrategyProfile:
     version: str
     execution_cutoff_hour: int = 15
@@ -189,6 +303,9 @@ class TradeExecutionObservability:
     structure_is_crowded: bool = False
     dominant_theme_weak: bool = False
     used_generated_targets: bool = False
+    market_environment_state: str = ""
+    market_stage: str = ""
+    report_confidence: str = ""
     key_metrics: dict[str, float | int | str | None] = field(default_factory=dict)
 
 
@@ -219,6 +336,8 @@ class BroadMarketSnapshot:
     theme_contexts: dict[str, ThemeTacticalContext] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
     source_tag: str = "live"
+    environment: MarketEnvironmentRating | None = None
+    stage: MarketStage | None = None
 
 
 @dataclass(frozen=True)

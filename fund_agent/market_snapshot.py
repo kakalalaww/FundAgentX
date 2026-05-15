@@ -13,7 +13,8 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from .config import load_settings
-from .models import BroadMarketSnapshot, IndexQuote, MarketBreadth, TacticalSignal, ThemeTacticalContext
+from .decision_engine import evaluate_market_environment, evaluate_market_stage
+from .models import BroadMarketSnapshot, IndexQuote, MarketBreadth, MarketEnvironmentRating, MarketStage, TacticalSignal, ThemeTacticalContext
 from .strategy import load_strategy_profile
 from .theme_registry import DEFAULT_THEME_REGISTRY, ThemeRegistryEntry
 from .tushare_init import init_tushare_pro
@@ -134,6 +135,9 @@ class BroadMarketClient:
             warnings=tuple(warnings),
             source_tag="live",
         )
+        environment = evaluate_market_environment(snapshot)
+        stage = evaluate_market_stage(snapshot, environment)
+        snapshot = replace(snapshot, environment=environment, stage=stage)
         if self.snapshot_cache_ttl_seconds > 0:
             self._snapshot_cached_at = now
             self._snapshot_cached_value = snapshot
@@ -849,6 +853,20 @@ def format_market_snapshot(snapshot: BroadMarketSnapshot) -> str:
             f" signal={snapshot.market_flow.signal}"
             f" summary={snapshot.market_flow.summary}"
         )
+    if snapshot.environment is not None:
+        lines.append(
+            "environment:"
+            f" state={snapshot.environment.state}"
+            f" label={snapshot.environment.label_cn}"
+            f" score={snapshot.environment.score}"
+            f" confidence={snapshot.environment.confidence}"
+        )
+    if snapshot.stage is not None:
+        lines.append(
+            "stage:"
+            f" stage={snapshot.stage.stage}"
+            f" label={snapshot.stage.label_cn}"
+        )
     if snapshot.theme_contexts:
         lines.append("theme_contexts:")
         for fund_code, context in sorted(snapshot.theme_contexts.items()):
@@ -887,6 +905,8 @@ def market_snapshot_to_dict(snapshot: BroadMarketSnapshot) -> dict[str, Any]:
         "theme_contexts": theme_contexts,
         "warnings": list(snapshot.warnings),
         "source_tag": snapshot.source_tag,
+        "environment": asdict(snapshot.environment) if snapshot.environment is not None else None,
+        "stage": asdict(snapshot.stage) if snapshot.stage is not None else None,
     }
 
 
@@ -922,6 +942,36 @@ def _deserialize_theme_context(payload: dict[str, Any]) -> ThemeTacticalContext:
     )
 
 
+def _deserialize_environment(payload: dict[str, Any] | None) -> MarketEnvironmentRating | None:
+    if not payload:
+        return None
+    return MarketEnvironmentRating(
+        state=str(payload.get("state", "")),
+        label_cn=str(payload.get("label_cn", "")),
+        score=int(payload.get("score", 0) or 0),
+        liquidity_score=int(payload.get("liquidity_score", 0) or 0),
+        sentiment_score=int(payload.get("sentiment_score", 0) or 0),
+        trend_score=int(payload.get("trend_score", 0) or 0),
+        flow_score=int(payload["flow_score"]) if payload.get("flow_score") is not None else None,
+        confidence=str(payload.get("confidence", "medium")),
+        reasons=tuple(str(item) for item in (payload.get("reasons", []) or [])),
+        blocked_actions=tuple(str(item) for item in (payload.get("blocked_actions", []) or [])),
+        allowed_actions=tuple(str(item) for item in (payload.get("allowed_actions", []) or [])),
+    )
+
+
+def _deserialize_stage(payload: dict[str, Any] | None) -> MarketStage | None:
+    if not payload:
+        return None
+    return MarketStage(
+        stage=str(payload.get("stage", "")),
+        label_cn=str(payload.get("label_cn", "")),
+        day_count=int(payload["day_count"]) if payload.get("day_count") is not None else None,
+        basis=tuple(str(item) for item in (payload.get("basis", []) or [])),
+        next_confirmation_needed=tuple(str(item) for item in (payload.get("next_confirmation_needed", []) or [])),
+    )
+
+
 def load_market_snapshot(path: str | Path) -> BroadMarketSnapshot:
     json_path = Path(path)
     if not json_path.exists():
@@ -954,6 +1004,8 @@ def load_market_snapshot(path: str | Path) -> BroadMarketSnapshot:
         theme_contexts=theme_contexts,
         warnings=tuple(str(item) for item in (payload.get("warnings", []) or [])),
         source_tag=str(payload.get("source_tag", "file")),
+        environment=_deserialize_environment(payload.get("environment")),
+        stage=_deserialize_stage(payload.get("stage")),
     )
 
 

@@ -6,8 +6,9 @@ from unittest.mock import Mock, patch
 
 import pandas as pd
 
-from fund_agent.market_snapshot import BroadMarketClient
-from fund_agent.models import TacticalSignal, ThemeTacticalContext
+from fund_agent.decision_engine import evaluate_market_environment, evaluate_market_stage
+from fund_agent.market_snapshot import BroadMarketClient, market_snapshot_to_dict
+from fund_agent.models import BroadMarketSnapshot, IndexQuote, MarketBreadth, TacticalSignal, ThemeTacticalContext
 
 
 class BroadMarketBreadthTest(unittest.TestCase):
@@ -363,6 +364,66 @@ class BroadMarketBreadthTest(unittest.TestCase):
         self.assertIn("trade_date", calls["market"][0])
         self.assertNotIn("start_date", calls["market"][0])
         self.assertIn("start_date", calls["hsgt"][0])
+
+    def test_decision_engine_classifies_high_volume_selloff(self) -> None:
+        snapshot = BroadMarketSnapshot(
+            generated_at=datetime(2026, 5, 15, 15, 1, 0),
+            indices={
+                "上证": IndexQuote("000001.SH", "上证指数", 4135.39, -1.02, 1.5e12, 1.52, 1.86),
+                "深成": IndexQuote("399001.SZ", "深证成指", 15561.37, -1.17, 1.8e12, 3.5, 2.59),
+                "创业板": IndexQuote("399006.SZ", "创业板指", 3929.06, -0.56, 8.8e11, 4.67, 3.35),
+                "沪深300": IndexQuote("000300.SH", "沪深300", 4859.59, -1.12, 8.8e11, 0.84, 2.09),
+                "科创50": IndexQuote("000688.SH", "科创50", 1696.26, -1.67, 1.9e11, 3.14, 5.79),
+                "中证1000": IndexQuote("000852.SH", "中证1000", 8682.65, -1.09, 7.3e11, 3.59, 2.63),
+            },
+            breadth=MarketBreadth(5517, 1816, 3584, 117, 75, 48, 3.37e12, "unit-test"),
+            total_amount_yuan=3.37e12,
+            avg_5d_amount_yuan=2.75e12,
+            amount_vs_5d_pct=22.38,
+            market_flow=TacticalSignal(
+                name="market_flow",
+                source="unit-test",
+                trade_date="20260515",
+                signal="divergent",
+                metrics={"net_amount": -1134.39e8},
+                summary="main outflow",
+            ),
+        )
+
+        environment = evaluate_market_environment(snapshot)
+        stage = evaluate_market_stage(snapshot, environment)
+
+        self.assertEqual(environment.state, "reduce_only")
+        self.assertEqual(environment.label_cn, "只减不增")
+        self.assertEqual(stage.stage, "risk_release_day_1")
+        self.assertIn("new_theme_buy", environment.blocked_actions)
+
+    def test_market_snapshot_dict_includes_decision_fields(self) -> None:
+        snapshot = BroadMarketSnapshot(
+            generated_at=datetime(2026, 5, 15, 15, 1, 0),
+            indices={"沪深300": IndexQuote("000300.SH", "沪深300", 1.0, 1.0, 1e8, None, None)},
+            breadth=MarketBreadth(10, 8, 2, 0, 1, 0, 1e8, "unit-test"),
+            total_amount_yuan=1e8,
+            avg_5d_amount_yuan=9e7,
+            amount_vs_5d_pct=11.11,
+        )
+        environment = evaluate_market_environment(snapshot)
+        stage = evaluate_market_stage(snapshot, environment)
+        snapshot = BroadMarketSnapshot(
+            generated_at=snapshot.generated_at,
+            indices=snapshot.indices,
+            breadth=snapshot.breadth,
+            total_amount_yuan=snapshot.total_amount_yuan,
+            avg_5d_amount_yuan=snapshot.avg_5d_amount_yuan,
+            amount_vs_5d_pct=snapshot.amount_vs_5d_pct,
+            environment=environment,
+            stage=stage,
+        )
+
+        payload = market_snapshot_to_dict(snapshot)
+
+        self.assertEqual(payload["environment"]["state"], environment.state)
+        self.assertEqual(payload["stage"]["stage"], stage.stage)
 
 
 if __name__ == "__main__":

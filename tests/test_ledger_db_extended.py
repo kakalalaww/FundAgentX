@@ -12,9 +12,12 @@ from fund_agent.ledger_db import (
     import_transactions_to_db,
     init_ledger_db,
     insert_execution_review,
+    load_signal_states_from_db,
     upsert_execution_run,
+    upsert_signal_states,
+    update_signal_states_from_reports,
 )
-from fund_agent.models import ExecutionReviewRecord, ExecutionRunRecord
+from fund_agent.models import ExecutionReviewRecord, ExecutionRunRecord, FundSignalState, PositionReport
 
 
 class LedgerDbExtendedTest(unittest.TestCase):
@@ -98,6 +101,82 @@ class LedgerDbExtendedTest(unittest.TestCase):
         self.assertEqual(stats["execution_runs"], 1)
         self.assertEqual(stats["execution_reviews"], 1)
 
+    def test_signal_state_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "ledger.db"
+            init_ledger_db(db_path)
+            upsert_signal_states(
+                [
+                    FundSignalState(
+                        fund_code="025832",
+                        peak_pnl_pct=12.5,
+                        peak_pnl_amount=120.0,
+                        consecutive_cost_break_days=2,
+                        consecutive_loss_leader_days=1,
+                        last_nav=0.98,
+                        last_pnl_pct=-1.5,
+                        last_daily_pnl=-65.0,
+                        last_updated=datetime(2026, 5, 15, 15, 0, 0),
+                        payload={"fund_name": "天弘中证电网设备主题指数A"},
+                    )
+                ],
+                db_path,
+            )
+            states = load_signal_states_from_db(db_path)
+            stats = get_db_stats(db_path)
+
+        self.assertEqual(stats["signal_states"], 1)
+        self.assertEqual(states["025832"].consecutive_cost_break_days, 2)
+        self.assertEqual(states["025832"].payload["fund_name"], "天弘中证电网设备主题指数A")
+
+    def test_signal_state_same_day_update_does_not_double_count(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = Path(temp_dir) / "ledger.db"
+            init_ledger_db(db_path)
+            report = _position_report("021033", current_nav=1.86, cost_nav=1.90)
+            update_signal_states_from_reports(
+                [report],
+                daily_pnl_by_code={"021033": -1.0},
+                confirmed_nav_by_code={"021033": 1.86},
+                db_path=db_path,
+                as_of=datetime(2026, 5, 15, 15, 0, 0),
+            )
+            update_signal_states_from_reports(
+                [report],
+                daily_pnl_by_code={"021033": -1.0},
+                confirmed_nav_by_code={"021033": 1.86},
+                db_path=db_path,
+                as_of=datetime(2026, 5, 15, 16, 0, 0),
+            )
+            states = load_signal_states_from_db(db_path)
+
+        self.assertEqual(states["021033"].consecutive_cost_break_days, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _position_report(fund_code: str, *, current_nav: float, cost_nav: float) -> PositionReport:
+    return PositionReport(
+        fund_code=fund_code,
+        fund_name="unit-test",
+        platform="alipay",
+        fund_type="权益指数",
+        shares=100.0,
+        cost_amount=cost_nav * 100.0,
+        cost_nav=cost_nav,
+        current_nav=current_nav,
+        current_value=current_nav * 100.0,
+        pnl_amount=(current_nav - cost_nav) * 100.0,
+        pnl_pct=current_nav / cost_nav - 1.0,
+        weight=1.0,
+        latest_nav_date=date(2026, 5, 15),
+        estimated_time=datetime(2026, 5, 15, 14, 52, 0),
+        managers=(),
+        current_scale_billion=None,
+        target_weight=None,
+        period_returns={},
+        top_holdings=(),
+        note="",
+    )

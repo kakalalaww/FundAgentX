@@ -29,6 +29,9 @@ def run_session(
     allow_sell: bool = False,
     min_trade: float = 10.0,
     analysis_mode: str = "full",
+    total_plan_amount: float | None = None,
+    available_cash: float | None = None,
+    state_db_path: str | None = None,
 ) -> SessionArtifacts:
     started_at = datetime.now()
     target_dir = Path(output_dir)
@@ -93,6 +96,9 @@ def run_session(
             snapshots,
             pending_orders=state.pending_orders,
             target_profiles=state.target_profiles,
+            total_plan_amount=total_plan_amount,
+            available_cash=available_cash,
+            state_db_path=state_db_path or db_path,
         )
         markdown = render_daily_briefing(
             state.positions,

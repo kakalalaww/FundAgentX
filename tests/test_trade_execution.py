@@ -91,7 +91,7 @@ class TradeExecutionTest(unittest.TestCase):
         self.assertIn("全市场上涨/下跌家数", result.markdown)
         self.assertIn("数据缺失，此项无法判断", result.markdown)
 
-    def test_output_keeps_exact_four_sections(self) -> None:
+    def test_output_includes_v2_decision_sections(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             ledger_path, targets_path = _write_minimal_inputs(temp_dir)
             with (
@@ -107,11 +107,16 @@ class TradeExecutionTest(unittest.TestCase):
                     )
                 )
 
-        self.assertEqual(result.markdown.count("## "), 4)
+        self.assertGreaterEqual(result.markdown.count("## "), 6)
+        self.assertIn("## 0. 决策摘要", result.markdown)
         self.assertIn("## 1. 最终交易指令", result.markdown)
         self.assertIn("## 2. 下单清单", result.markdown)
         self.assertIn("## 3. 核心证据链", result.markdown)
         self.assertIn("## 4. 失效条件", result.markdown)
+        self.assertIn("## 5. 三情景决策树", result.markdown)
+        self.assertIn("## 6. 标的动作门槛", result.markdown)
+        self.assertIn("交易环境", result.markdown)
+        self.assertIn("现金纪律", result.markdown)
 
     def test_board_snapshot_reuses_preloaded_fund_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -159,6 +164,9 @@ class TradeExecutionTest(unittest.TestCase):
         self.assertIn(result.observability.block_stage, {"market_weak", "market_and_theme_weak"})
         self.assertTrue(result.observability.market_is_weak)
         self.assertGreaterEqual(result.observability.blocked_action_count, 0)
+        self.assertEqual(result.observability.market_environment_state, "reduce_only")
+        self.assertEqual(result.observability.market_stage, "risk_release_day_1")
+        self.assertIn("cash_recommended_reserve_pct", result.observability.key_metrics)
 
     def test_thematic_index_fund_uses_tracking_index_before_board(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

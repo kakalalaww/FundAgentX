@@ -7,7 +7,15 @@ from datetime import date, datetime
 from pathlib import Path
 
 from .ledger import load_ledger
-from .models import ExecutionReviewRecord, ExecutionRunRecord, LedgerPosition, TargetProfile, TransactionRecord
+from .models import (
+    ExecutionReviewRecord,
+    ExecutionRunRecord,
+    FundSignalState,
+    LedgerPosition,
+    PositionReport,
+    TargetProfile,
+    TransactionRecord,
+)
 from .targets import load_target_profiles
 from .transactions import load_transactions
 
@@ -118,6 +126,21 @@ CREATE TABLE IF NOT EXISTS execution_reviews (
     updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_execution_reviews_run_id ON execution_reviews(run_id);
+
+CREATE TABLE IF NOT EXISTS portfolio_signal_state (
+    fund_code TEXT PRIMARY KEY,
+    peak_pnl_pct REAL,
+    peak_pnl_amount REAL,
+    consecutive_cost_break_days INTEGER NOT NULL DEFAULT 0,
+    consecutive_loss_leader_days INTEGER NOT NULL DEFAULT 0,
+    last_nav REAL,
+    last_pnl_pct REAL,
+    last_daily_pnl REAL,
+    last_updated TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -362,6 +385,156 @@ def insert_execution_review(record: ExecutionReviewRecord, db_path: str | Path) 
         _finalize(conn)
 
 
+def load_signal_states_from_db(db_path: str | Path) -> dict[str, FundSignalState]:
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        rows = conn.execute(
+            """
+            SELECT fund_code, peak_pnl_pct, peak_pnl_amount, consecutive_cost_break_days,
+                   consecutive_loss_leader_days, last_nav, last_pnl_pct, last_daily_pnl,
+                   last_updated, payload_json
+            FROM portfolio_signal_state
+            ORDER BY fund_code ASC
+            """
+        ).fetchall()
+    finally:
+        conn.close()
+    states: dict[str, FundSignalState] = {}
+    for row in rows:
+        payload: dict[str, object]
+        try:
+            raw_payload = json.loads(row["payload_json"] or "{}")
+            payload = raw_payload if isinstance(raw_payload, dict) else {}
+        except json.JSONDecodeError:
+            payload = {}
+        states[row["fund_code"]] = FundSignalState(
+            fund_code=row["fund_code"],
+            peak_pnl_pct=float(row["peak_pnl_pct"]) if row["peak_pnl_pct"] is not None else None,
+            peak_pnl_amount=float(row["peak_pnl_amount"]) if row["peak_pnl_amount"] is not None else None,
+            consecutive_cost_break_days=int(row["consecutive_cost_break_days"] or 0),
+            consecutive_loss_leader_days=int(row["consecutive_loss_leader_days"] or 0),
+            last_nav=float(row["last_nav"]) if row["last_nav"] is not None else None,
+            last_pnl_pct=float(row["last_pnl_pct"]) if row["last_pnl_pct"] is not None else None,
+            last_daily_pnl=float(row["last_daily_pnl"]) if row["last_daily_pnl"] is not None else None,
+            last_updated=datetime.fromisoformat(row["last_updated"]) if row["last_updated"] else None,
+            payload=payload,
+        )
+    return states
+
+
+def upsert_signal_states(states: dict[str, FundSignalState] | list[FundSignalState], db_path: str | Path) -> None:
+    now = datetime.now().isoformat(sep=" ", timespec="seconds")
+    items = list(states.values()) if isinstance(states, dict) else list(states)
+    conn = _connect(db_path)
+    try:
+        conn.executescript(SCHEMA_SQL)
+        conn.executemany(
+            """
+            INSERT INTO portfolio_signal_state (
+                fund_code, peak_pnl_pct, peak_pnl_amount, consecutive_cost_break_days,
+                consecutive_loss_leader_days, last_nav, last_pnl_pct, last_daily_pnl,
+                last_updated, payload_json, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fund_code) DO UPDATE SET
+                peak_pnl_pct=excluded.peak_pnl_pct,
+                peak_pnl_amount=excluded.peak_pnl_amount,
+                consecutive_cost_break_days=excluded.consecutive_cost_break_days,
+                consecutive_loss_leader_days=excluded.consecutive_loss_leader_days,
+                last_nav=excluded.last_nav,
+                last_pnl_pct=excluded.last_pnl_pct,
+                last_daily_pnl=excluded.last_daily_pnl,
+                last_updated=excluded.last_updated,
+                payload_json=excluded.payload_json,
+                updated_at=excluded.updated_at
+            """,
+            [
+                (
+                    item.fund_code,
+                    item.peak_pnl_pct,
+                    item.peak_pnl_amount,
+                    int(item.consecutive_cost_break_days),
+                    int(item.consecutive_loss_leader_days),
+                    item.last_nav,
+                    item.last_pnl_pct,
+                    item.last_daily_pnl,
+                    (item.last_updated or datetime.now()).isoformat(sep=" ", timespec="seconds"),
+                    json.dumps(item.payload, ensure_ascii=False),
+                    now,
+                    now,
+                )
+                for item in items
+            ],
+        )
+    finally:
+        _finalize(conn)
+
+
+def update_signal_states_from_reports(
+    reports: list[PositionReport],
+    *,
+    daily_pnl_by_code: dict[str, float] | None = None,
+    confirmed_nav_by_code: dict[str, float] | None = None,
+    db_path: str | Path,
+    as_of: datetime | None = None,
+) -> dict[str, FundSignalState]:
+    previous = load_signal_states_from_db(db_path)
+    daily_pnl = daily_pnl_by_code or {}
+    min_daily_pnl = min((value for value in daily_pnl.values() if value < 0), default=None)
+    updated_at = as_of or datetime.now()
+    updated: dict[str, FundSignalState] = {}
+    for report in reports:
+        prior = previous.get(report.fund_code)
+        same_day_update = bool(prior and prior.last_updated and prior.last_updated.date() == updated_at.date())
+        legacy_same_day_state = bool(same_day_update and prior and "confirmed_nav" not in prior.payload)
+        pnl_pct = report.pnl_pct * 100.0
+        peak_pnl_pct = pnl_pct
+        if prior is not None and prior.peak_pnl_pct is not None:
+            peak_pnl_pct = max(peak_pnl_pct, prior.peak_pnl_pct)
+        peak_pnl_amount = report.pnl_amount
+        if prior is not None and prior.peak_pnl_amount is not None:
+            peak_pnl_amount = max(peak_pnl_amount, prior.peak_pnl_amount)
+        confirmed_nav = (confirmed_nav_by_code or {}).get(report.fund_code, report.current_nav)
+        cost_break_days = 0
+        if confirmed_nav < report.cost_nav:
+            previous_break_days = prior.consecutive_cost_break_days if prior else 0
+            if same_day_update:
+                cost_break_days = 1 if legacy_same_day_state else max(previous_break_days, 1)
+            else:
+                cost_break_days = previous_break_days + 1
+        current_daily_pnl = daily_pnl.get(report.fund_code)
+        is_loss_leader = min_daily_pnl is not None and current_daily_pnl == min_daily_pnl
+        if is_loss_leader:
+            previous_loss_leader_days = prior.consecutive_loss_leader_days if prior else 0
+            if same_day_update:
+                loss_leader_days = 1 if legacy_same_day_state else max(previous_loss_leader_days, 1)
+            else:
+                loss_leader_days = previous_loss_leader_days + 1
+        else:
+            loss_leader_days = 0
+        updated[report.fund_code] = FundSignalState(
+            fund_code=report.fund_code,
+            peak_pnl_pct=peak_pnl_pct,
+            peak_pnl_amount=peak_pnl_amount,
+            consecutive_cost_break_days=cost_break_days,
+            consecutive_loss_leader_days=loss_leader_days,
+            last_nav=confirmed_nav,
+            last_pnl_pct=pnl_pct,
+            last_daily_pnl=current_daily_pnl,
+            last_updated=updated_at,
+            payload={
+                "fund_name": report.fund_name,
+                "current_weight": report.weight,
+                "cost_nav": report.cost_nav,
+                "confirmed_nav": confirmed_nav,
+                "current_value": report.current_value,
+                "is_loss_leader": is_loss_leader,
+            },
+        )
+    upsert_signal_states(updated, db_path)
+    return updated
+
+
 def load_positions_from_db(db_path: str | Path) -> list[LedgerPosition]:
     conn = _connect(db_path)
     try:
@@ -513,6 +686,7 @@ def get_db_stats(db_path: str | Path) -> dict[str, int]:
             "targets": int(conn.execute("SELECT COUNT(*) FROM target_profiles").fetchone()[0]),
             "execution_runs": int(conn.execute("SELECT COUNT(*) FROM execution_runs").fetchone()[0]),
             "execution_reviews": int(conn.execute("SELECT COUNT(*) FROM execution_reviews").fetchone()[0]),
+            "signal_states": int(conn.execute("SELECT COUNT(*) FROM portfolio_signal_state").fetchone()[0]),
         }
     finally:
         conn.close()

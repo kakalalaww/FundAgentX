@@ -10,7 +10,9 @@ from zoneinfo import ZoneInfo
 
 from .config import load_settings
 from .board_watch import EastmoneyBoardClient
+from .decision_engine import build_decision_context, evaluate_market_environment, evaluate_market_stage
 from .execution_rules import evaluate_execution_constraints
+from .ledger_db import load_signal_states_from_db, update_signal_states_from_reports
 from .market_snapshot import BroadMarketClient, load_market_snapshot
 from .models import (
     BroadMarketSnapshot,
@@ -19,6 +21,9 @@ from .models import (
     IndexQuote,
     PendingOrder,
     PositionReport,
+    QDIIMarketSnapshot,
+    QuotePositionMetrics,
+    ReportConfidence,
     RebalanceAction,
     RebalancePlan,
     TargetProfile,
@@ -34,6 +39,8 @@ from .portfolio_workflow import (
 from .strategy import load_strategy_profile
 from .targets import generate_target_profiles
 from .theme_registry import get_theme_registry_entry
+from .qdii_market import collect_qdii_market_snapshot
+from .quote_history import collect_quote_position_metrics
 
 
 SH_TZ = ZoneInfo("Asia/Shanghai")
@@ -54,6 +61,9 @@ class TradeExecutionConfig:
     target_style: str = "aggressive"
     analysis_mode: str = "full"
     new_cash: float = 2000.0
+    total_plan_amount: float | None = None
+    available_cash: float | None = None
+    state_db_path: str | None = None
     min_trade: float = 10.0
     allow_sell: bool = False
     focus_funds: tuple[str, ...] = ()
@@ -161,9 +171,14 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
         market_snapshot=market_snapshot,
         board_snapshots=board_snapshots,
         pending_orders=state.pending_orders,
+        target_profiles=state.target_profiles,
         plan=plan,
         used_generated_targets=used_generated_targets,
         state_warnings=state.warnings,
+        snapshots=snapshots,
+        total_plan_amount=config.total_plan_amount,
+        available_cash=config.available_cash,
+        state_db_path=config.state_db_path,
     )
     markdown = _render_trade_execution_markdown(context)
     run_id = now.strftime("tradeexec-%Y%m%d-%H%M%S")
@@ -204,6 +219,7 @@ def resolve_default_input_path(kind: str) -> str | None:
         "ledger": DEFAULT_LEDGER_PATH,
         "pending_orders": DEFAULT_PENDING_ORDERS_PATH,
         "targets": DEFAULT_TARGETS_PATH,
+        "state_db": Path("tmp-review") / "state.db",
     }
     path = mapping.get(kind)
     if path is None:
@@ -263,9 +279,14 @@ def _evaluate_context(
     market_snapshot: BroadMarketSnapshot,
     board_snapshots: dict[str, dict[str, object]],
     pending_orders: list[PendingOrder],
+    target_profiles: list[TargetProfile],
     plan: RebalancePlan | None,
     used_generated_targets: bool,
     state_warnings: list[str],
+    snapshots: dict[str, FundSnapshot],
+    total_plan_amount: float | None,
+    available_cash: float | None,
+    state_db_path: str | None,
 ) -> dict[str, object]:
     decision = "只做计划不执行"
     confidence = "高"
@@ -279,6 +300,53 @@ def _evaluate_context(
     dominant_theme_weak = False
     primary_quotes, primary_quote_warnings = _collect_primary_quotes(expected_report.positions)
     proxy_quotes, proxy_quote_warnings = _collect_proxy_etf_quotes(expected_report.positions)
+    quote_metrics, quote_metric_warnings = collect_quote_position_metrics([item.fund_code for item in expected_report.positions])
+    qdii_market = collect_qdii_market_snapshot([item.fund_code for item in expected_report.positions])
+    signal_states = {}
+    if state_db_path:
+        try:
+            signal_states = load_signal_states_from_db(state_db_path)
+        except Exception as exc:
+            state_warnings.append(f"signal_state_unavailable:{_compact_error(exc)}")
+    if market_snapshot.environment is None:
+        market_environment = evaluate_market_environment(market_snapshot)
+    else:
+        market_environment = market_snapshot.environment
+    if market_snapshot.stage is None:
+        market_stage = evaluate_market_stage(market_snapshot, market_environment)
+    else:
+        market_stage = market_snapshot.stage
+    evidence_grade_map = _build_trade_evidence_grades(expected_report.positions, primary_quotes, proxy_quotes)
+    decision_context = build_decision_context(
+        positions=[],
+        confirmed_report=expected_report,
+        snapshots=snapshots,
+        market_snapshot=market_snapshot,
+        primary_quotes=primary_quotes,
+        proxy_quotes=proxy_quotes,
+        quote_metrics=quote_metrics,
+        qdii_market=qdii_market,
+        target_by_code={item.fund_code: item for item in target_profiles},
+        evidence_grades=evidence_grade_map,
+        pending_buy_total=sum(item.pending_buy_amount for item in pending_orders),
+        total_plan_amount=total_plan_amount,
+        available_cash=available_cash,
+        signal_states=signal_states,
+    )
+    if state_db_path:
+        try:
+            update_signal_states_from_reports(
+                expected_report.positions,
+                daily_pnl_by_code=_estimate_daily_pnl_by_code(expected_report.positions, snapshots),
+                confirmed_nav_by_code={
+                    code: snapshot.latest_nav
+                    for code, snapshot in snapshots.items()
+                },
+                db_path=state_db_path,
+                as_of=now,
+            )
+        except Exception as exc:
+            state_warnings.append(f"signal_state_write_failed:{_compact_error(exc)}")
     tactical_focus = _select_tactical_focus_position(expected_report.positions, primary_quotes)
     block_stage = "precheck"
     candidate_actions = _extract_candidate_actions(plan)
@@ -307,7 +375,7 @@ def _evaluate_context(
                     )
 
         market_flow = market_snapshot.market_flow
-        market_is_weak = bool(
+        market_is_weak = market_environment.state in {"reduce_only", "halt_new_risk"} or bool(
             market_flow and market_flow.signal.startswith("risk_off")
         ) or _all_major_indices_negative(market_snapshot)
 
@@ -329,6 +397,10 @@ def _evaluate_context(
             block_stage = "missing_key_data"
             downgrade_reasons.append("key_realtime_fields_missing")
             execution_summary = "关键实时字段缺失且会影响方向判断，按纪律只做计划不执行。"
+        elif market_environment.state == "halt_new_risk":
+            block_stage = "halt_new_risk"
+            downgrade_reasons.append("market_environment_halt_new_risk")
+            execution_summary = f"交易环境={market_environment.label_cn}，只允许计划和风险控制，不放行新增买入。"
         elif market_is_weak and dominant_theme_weak:
             block_stage = "market_and_theme_weak"
             downgrade_reasons.append("market_and_dominant_theme_weak")
@@ -403,7 +475,7 @@ def _evaluate_context(
         key_data_missing=tuple(key_data_missing),
         downgrade_reasons=tuple(downgrade_reasons),
         state_warnings=tuple(state_warnings),
-        market_warnings=tuple(list(market_snapshot.warnings) + primary_quote_warnings + proxy_quote_warnings),
+        market_warnings=tuple(list(market_snapshot.warnings) + primary_quote_warnings + proxy_quote_warnings + quote_metric_warnings + list(qdii_market.warnings)),
         board_warnings=tuple(board_warnings),
         candidate_action_count=len(plan.actions) if plan is not None else 0,
         actionable_action_count=len(candidate_actions),
@@ -412,6 +484,9 @@ def _evaluate_context(
         structure_is_crowded=structure_is_crowded,
         dominant_theme_weak=dominant_theme_weak,
         used_generated_targets=used_generated_targets,
+        market_environment_state=market_environment.state,
+        market_stage=market_stage.stage,
+        report_confidence=decision_context.confidence.level,
         key_metrics={
             "top3_weight": round(sum(item.weight for item in expected_report.positions[:3]), 6) if expected_report.positions else 0.0,
             "max_single_fund_weight": round(max((item.weight for item in expected_report.positions), default=0.0), 6),
@@ -423,6 +498,9 @@ def _evaluate_context(
             "market_flow_signal": market_snapshot.market_flow.signal if market_snapshot.market_flow is not None else None,
             "primary_quote_count": len(primary_quotes),
             "proxy_quote_count": len(proxy_quotes),
+            "quote_metrics_count": len(quote_metrics),
+            "cash_deployment_budget": decision_context.cash_profile.deployment_budget,
+            "cash_recommended_reserve_pct": decision_context.cash_profile.recommended_reserve_pct,
         },
     )
 
@@ -431,6 +509,7 @@ def _evaluate_context(
         "confidence": confidence,
         "execution_summary": execution_summary,
         "latest_execute_time": latest_execute_time,
+        "decision_context": decision_context,
         "order_rows": order_rows,
         "evidence_items": evidence_items,
         "invalidation_items": invalidation_items,
@@ -441,6 +520,24 @@ def _evaluate_context(
 
 def _render_trade_execution_markdown(context: dict[str, object]) -> str:
     lines: list[str] = []
+    decision_context = context.get("decision_context")
+    if decision_context is not None:
+        lines.append("## 0. 决策摘要")
+        lines.append(f"- 交易环境：{decision_context.environment.label_cn} / {decision_context.environment.state}，综合分 {decision_context.environment.score}，置信度 {decision_context.environment.confidence}")
+        lines.append(f"- 市场阶段：{decision_context.stage.label_cn} / {decision_context.stage.stage}")
+        lines.append(f"- 报告置信度：{decision_context.confidence.level}，证据等级 {decision_context.confidence.evidence_grade}，决策边界 {decision_context.confidence.decision_limit}")
+        lines.append(
+            "- 现金纪律："
+            f"可用现金 {_fmt_money(decision_context.cash_profile.available_cash)}，"
+            f"待确认 {_fmt_money(decision_context.cash_profile.pending_buy_total)}，"
+            f"建议保留 {_fmt_pct_value(decision_context.cash_profile.recommended_reserve_pct * 100 if decision_context.cash_profile.recommended_reserve_pct is not None else None)}，"
+            f"可部署 {_fmt_money(decision_context.cash_profile.deployment_budget)}"
+        )
+        lines.append(f"- 允许动作：{', '.join(decision_context.environment.allowed_actions) or '--'}")
+        lines.append(f"- 禁止动作：{', '.join(decision_context.environment.blocked_actions) or '--'}")
+        if decision_context.environment.reasons:
+            lines.append("- 核心依据：" + "；".join(decision_context.environment.reasons[:4]))
+        lines.append("")
     lines.append("## 1. 最终交易指令")
     lines.append(f"- 决策指令：{context['decision']}")
     lines.append(f"- 置信度：{context['confidence']}")
@@ -466,6 +563,25 @@ def _render_trade_execution_markdown(context: dict[str, object]) -> str:
     lines.append("## 4. 失效条件")
     for item in context["invalidation_items"]:
         lines.append(f"- {item}")
+    if decision_context is not None:
+        lines.append("")
+        lines.append("## 5. 三情景决策树")
+        lines.append("| 情景 | 盘面条件 | 组合动作 | 禁止事项 |")
+        lines.append("| --- | --- | --- | --- |")
+        for scenario in decision_context.scenarios:
+            lines.append(
+                f"| {scenario.label_cn} | {scenario.market_condition} | {scenario.portfolio_action} | "
+                f"{'；'.join(scenario.do_not_do) or '--'} |"
+            )
+        lines.append("")
+        lines.append("## 6. 标的动作门槛")
+        lines.append("| 基金 | 动作 | 节奏 | 价格条件 | QDII窗口/执行约束 |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for signal in decision_context.action_signals:
+            lines.append(
+                f"| {signal.fund_code} {signal.fund_name} | {signal.action} | {signal.trade_cadence} | "
+                f"{_format_signal_price_triggers(signal)} | {_format_signal_constraints(signal)} |"
+            )
     return "\n".join(lines)
 
 
@@ -1076,8 +1192,32 @@ def trade_execution_observability_to_dict(observability: TradeExecutionObservabi
         "structure_is_crowded": observability.structure_is_crowded,
         "dominant_theme_weak": observability.dominant_theme_weak,
         "used_generated_targets": observability.used_generated_targets,
+        "market_environment_state": observability.market_environment_state,
+        "market_stage": observability.market_stage,
+        "report_confidence": observability.report_confidence,
         "key_metrics": dict(observability.key_metrics),
     }
+
+
+def _build_trade_evidence_grades(
+    reports: list[PositionReport],
+    primary_quotes: dict[str, IndexQuote],
+    proxy_quotes: dict[str, IndexQuote],
+) -> dict[str, str]:
+    grades: dict[str, str] = {}
+    for report in reports:
+        entry = get_theme_registry_entry(report.fund_code)
+        if entry is None:
+            continue
+        if report.fund_code not in primary_quotes:
+            grades[report.fund_code] = "C(代理)" if report.fund_code in proxy_quotes else "D"
+        elif entry.primary_quote_kind == "proxy_etf" or "QDII" in report.fund_type.upper():
+            grades[report.fund_code] = "C(代理)"
+        elif report.fund_code not in proxy_quotes:
+            grades[report.fund_code] = "B"
+        else:
+            grades[report.fund_code] = "A"
+    return grades
 
 
 def _collect_board_warnings(board_snapshots: dict[str, dict[str, object]]) -> list[str]:
@@ -1216,6 +1356,15 @@ def _fmt_pct(value: object) -> str:
         return "数据缺失，此项无法判断"
 
 
+def _fmt_money(value: object) -> str:
+    if value in (None, ""):
+        return "数据缺失"
+    try:
+        return f"{float(value):.2f}元"
+    except (TypeError, ValueError):
+        return "数据缺失"
+
+
 def _fmt_yi(value: object) -> str:
     if value in (None, ""):
         return "数据缺失，此项无法判断"
@@ -1223,6 +1372,48 @@ def _fmt_yi(value: object) -> str:
         return f"{float(value) / 1e8:.2f}亿"
     except (TypeError, ValueError):
         return "数据缺失，此项无法判断"
+
+
+def _fmt_pct_value(value: object) -> str:
+    if value in (None, ""):
+        return "数据缺失"
+    try:
+        return f"{float(value):.2f}%"
+    except (TypeError, ValueError):
+        return "数据缺失"
+
+
+def _format_signal_price_triggers(signal) -> str:
+    if not getattr(signal, "price_triggers", None):
+        return "--"
+    parts = []
+    for trigger in signal.price_triggers[:3]:
+        price = "--" if trigger.price is None else f"{trigger.price:.4f}" if abs(trigger.price) < 10 else f"{trigger.price:.2f}"
+        parts.append(f"{trigger.label}{trigger.operator}{price}({trigger.action})")
+    if len(signal.price_triggers) > 3:
+        parts.append(f"另{len(signal.price_triggers) - 3}项")
+    return "；".join(parts)
+
+
+def _format_signal_constraints(signal) -> str:
+    values = []
+    if getattr(signal, "qdii_execution_window", ""):
+        values.append(signal.qdii_execution_window)
+    values.extend(getattr(signal, "execution_constraints", ()))
+    return "；".join(str(item) for item in dict.fromkeys(values) if item) or "--"
+
+
+def _estimate_daily_pnl_by_code(reports: list[PositionReport], snapshots: dict[str, FundSnapshot]) -> dict[str, float]:
+    result: dict[str, float] = {}
+    for report in reports:
+        snapshot = snapshots.get(report.fund_code)
+        if snapshot is None or snapshot.estimated_change_pct is None or snapshot.estimated_change_pct <= -99:
+            result[report.fund_code] = 0.0
+            continue
+        active_nav = snapshot.active_nav
+        previous_nav = active_nav / (1 + snapshot.estimated_change_pct / 100.0)
+        result[report.fund_code] = report.shares * (active_nav - previous_nav)
+    return result
 
 
 def _primary_quote_kind_label(value: str) -> str:

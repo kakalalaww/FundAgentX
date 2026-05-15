@@ -32,6 +32,18 @@ Use this local skill when the user is discussing aggressive fund configuration, 
 8. For this workspace, cross-check `D:\fund-workspace\docs\trade_execution_contract.md` before treating data as missing. Tool failure is not fact failure; accepted ETF proxies can downgrade primary-source failure to lower-grade evidence.
 9. For a live or simulated decision, fill `references/tail-close-checklist.md`.
 10. After the close, use `references/post-close-review-template.md`.
+11. Treat the decision engine state as the hard action gate:
+   - `可进攻`: staged risk add is allowed when fund-level triggers also pass.
+   - `可选择进攻`: only leaders or disciplined underweight sleeves can receive new money.
+   - `可防守`: no weak-theme averaging; defensive or observe-only actions dominate.
+   - `只减不增`: block new equity/theme risk; only observation or trim candidates.
+   - `全面停止`: plan-only or risk-control output.
+12. Every actionable idea must include trigger, invalidation, evidence grade, and confidence.
+13. The action gate must also carry:
+   - `trade_cadence`: 停止 / 网格 / 周定投 / 单笔分批.
+   - concrete MA5/MA10/MA20/cost-line price triggers when available.
+   - persisted state from `state.db` for floating-profit peak, consecutive cost-line breaks, and consecutive loss-leading days.
+14. For Nasdaq QDII sleeves, A-share proxy ETF discount is only an observation during A-share hours. Upgrade to buy consideration only after overseas Nasdaq/futures and FX confirmation.
 
 ## Default Stance
 
@@ -39,6 +51,7 @@ Use this local skill when the user is discussing aggressive fund configuration, 
 - Aggressive concentration is acceptable when the thesis is intact and the vehicle fits the job.
 - Active funds are slower information instruments than exchange-traded products; do not overstate intraday precision.
 - `No trade` is a valid and often preferred output when the edge is weak.
+- `Low confidence` is not a style preference; it is an execution constraint that blocks aggressive actions.
 
 ## Output Rule
 

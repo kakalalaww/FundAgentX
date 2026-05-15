@@ -21,6 +21,7 @@ from .ledger_db import (
     import_transactions_to_db,
     init_ledger_db,
     insert_execution_review,
+    load_signal_states_from_db,
     load_positions_from_db,
     upsert_execution_run,
 )
@@ -95,6 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     briefing.add_argument("--transactions", help="path to transaction csv")
     briefing.add_argument("--targets", help="path to target profiles csv")
     briefing.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
+    briefing.add_argument("--total-plan-amount", type=float, help="total planned capital for cash reserve modeling")
+    briefing.add_argument("--available-cash", type=float, help="currently available cash before pending orders")
+    briefing.add_argument("--state-db", help="sqlite state db for signal-state persistence")
     briefing.add_argument("--output-dir", default="reports", help="report output directory")
 
     advisor = subparsers.add_parser("advisor", help="generate a unified portfolio + pending-order advisor report")
@@ -117,6 +121,9 @@ def build_parser() -> argparse.ArgumentParser:
     trade_execution.add_argument("--transactions", help="path to transaction csv")
     trade_execution.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
     trade_execution.add_argument("--new-cash", type=float, default=2000.0, help="max new cash for this execution pass")
+    trade_execution.add_argument("--total-plan-amount", type=float, help="total planned capital for cash reserve modeling")
+    trade_execution.add_argument("--available-cash", type=float, help="currently available cash before pending orders")
+    trade_execution.add_argument("--state-db", help="sqlite state db for signal-state persistence")
     trade_execution.add_argument("--allow-sell", action="store_true", help="allow sell recommendations")
     trade_execution.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
     trade_execution.add_argument("--simulate-time", help="simulate current Asia/Shanghai time like 14:52")
@@ -164,6 +171,8 @@ def build_parser() -> argparse.ArgumentParser:
     db_export.add_argument("--ledger", required=True, help="target csv path")
     db_stats = ledger_db_sub.add_parser("stats", help="show sqlite ledger stats")
     db_stats.add_argument("--db", required=True, help="path to sqlite db file")
+    db_signal_state = ledger_db_sub.add_parser("signal-state", help="show persisted portfolio signal state")
+    db_signal_state.add_argument("--db", required=True, help="path to sqlite db file")
     db_diagnose = ledger_db_sub.add_parser("diagnose", help="analyze positions from sqlite db")
     db_diagnose.add_argument("--db", required=True, help="path to sqlite db file")
     _add_analysis_mode_arg(db_diagnose)
@@ -241,6 +250,9 @@ def build_parser() -> argparse.ArgumentParser:
     session_run_parser.add_argument("--mode", choices=("midday", "close", "weekly"), default="close")
     session_run_parser.add_argument("--allow-sell", action="store_true", help="allow sell recommendations")
     session_run_parser.add_argument("--min-trade", type=float, default=10.0, help="ignore smaller trade suggestions")
+    session_run_parser.add_argument("--total-plan-amount", type=float, help="total planned capital for cash reserve modeling")
+    session_run_parser.add_argument("--available-cash", type=float, help="currently available cash before pending orders")
+    session_run_parser.add_argument("--state-db", help="sqlite state db for signal-state persistence")
     session_run_parser.add_argument("--output-dir", default="reports", help="report output directory")
     session_run_parser.add_argument("--no-briefing", action="store_true", help="skip briefing output")
     session_run_parser.add_argument("--no-advisor", action="store_true", help="skip advisor output")
@@ -368,6 +380,9 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             snapshots,
             pending_orders=state.pending_orders,
             target_profiles=state.target_profiles,
+            total_plan_amount=args.total_plan_amount,
+            available_cash=args.available_cash,
+            state_db_path=args.state_db or args.db or resolve_default_input_path("state_db"),
         )
         markdown = render_daily_briefing(
             state.positions,
@@ -458,6 +473,9 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 target_style=args.target_style,
                 analysis_mode=analysis_mode,
                 new_cash=args.new_cash,
+                total_plan_amount=args.total_plan_amount,
+                available_cash=args.available_cash,
+                state_db_path=args.state_db or args.write_db or args.db or resolve_default_input_path("state_db"),
                 min_trade=args.min_trade,
                 allow_sell=args.allow_sell,
                 focus_funds=_parse_csv_values(args.focus_funds),
@@ -548,6 +566,24 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             return 0
         if args.db_command == "stats":
             print(json.dumps(get_db_stats(args.db), ensure_ascii=False, indent=2))
+            return 0
+        if args.db_command == "signal-state":
+            states = load_signal_states_from_db(args.db)
+            payload = {
+                code: {
+                    "peak_pnl_pct": state.peak_pnl_pct,
+                    "peak_pnl_amount": state.peak_pnl_amount,
+                    "consecutive_cost_break_days": state.consecutive_cost_break_days,
+                    "consecutive_loss_leader_days": state.consecutive_loss_leader_days,
+                    "last_nav": state.last_nav,
+                    "last_pnl_pct": state.last_pnl_pct,
+                    "last_daily_pnl": state.last_daily_pnl,
+                    "last_updated": state.last_updated.isoformat(sep=" ") if state.last_updated else None,
+                    "payload": state.payload,
+                }
+                for code, state in states.items()
+            }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
         if args.db_command == "diagnose":
             positions = load_positions_from_db(args.db)
@@ -713,6 +749,9 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 allow_sell=args.allow_sell,
                 min_trade=args.min_trade,
                 analysis_mode=analysis_mode,
+                total_plan_amount=args.total_plan_amount,
+                available_cash=args.available_cash,
+                state_db_path=args.state_db or args.db or resolve_default_input_path("state_db"),
             )
             if ledger_path:
                 print(f"portfolio_source: {Path(ledger_path).resolve()}")
