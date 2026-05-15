@@ -29,8 +29,9 @@ Use this local skill when the user is discussing aggressive fund configuration, 
    - `python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast`
    - or `.\scripts\trade-execution.ps1 -SimulateTime 14:52 -NewCash 2000 -Fast`
 7. Only fall back to separate `briefing` + `theme-board` + manual synthesis when the unified entrypoint cannot run cleanly.
-8. For a live or simulated decision, fill `references/tail-close-checklist.md`.
-9. After the close, use `references/post-close-review-template.md`.
+8. For this workspace, cross-check `D:\fund-workspace\docs\trade_execution_contract.md` before treating data as missing. Tool failure is not fact failure; accepted ETF proxies can downgrade primary-source failure to lower-grade evidence.
+9. For a live or simulated decision, fill `references/tail-close-checklist.md`.
+10. After the close, use `references/post-close-review-template.md`.
 
 ## Default Stance
 

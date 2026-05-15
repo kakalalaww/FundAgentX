@@ -9,7 +9,7 @@ from pathlib import Path
 import requests
 
 from .board_watch import EastmoneyBoardClient, format_board_snapshot
-from .briefing import render_daily_briefing
+from .briefing import build_briefing_enhancement, render_daily_briefing
 from .datasource import EastmoneyClient
 from .doctor import format_doctor_text, run_doctor
 from .ledger import load_ledger
@@ -24,7 +24,7 @@ from .ledger_db import (
     load_positions_from_db,
     upsert_execution_run,
 )
-from .market_snapshot import BroadMarketClient, format_market_snapshot, market_snapshot_to_dict
+from .market_snapshot import BroadMarketClient, format_market_snapshot, market_snapshot_to_dict, write_market_snapshot
 from .market_state import write_market_state
 from .models import MarketState
 from .models import ExecutionReviewRecord
@@ -91,6 +91,7 @@ def build_parser() -> argparse.ArgumentParser:
     briefing = subparsers.add_parser("briefing", help="generate a daily portfolio briefing")
     _add_portfolio_source_args(briefing)
     _add_analysis_mode_arg(briefing)
+    briefing.add_argument("--pending-orders", help="path to pending orders csv")
     briefing.add_argument("--transactions", help="path to transaction csv")
     briefing.add_argument("--targets", help="path to target profiles csv")
     briefing.add_argument("--target-style", choices=("aggressive", "balanced"), default="aggressive")
@@ -121,6 +122,7 @@ def build_parser() -> argparse.ArgumentParser:
     trade_execution.add_argument("--simulate-time", help="simulate current Asia/Shanghai time like 14:52")
     trade_execution.add_argument("--focus-funds", help="comma-separated focus fund codes")
     trade_execution.add_argument("--focus-boards", help="comma-separated focus board codes")
+    trade_execution.add_argument("--market-snapshot", help="path to pre-fetched market snapshot json")
     trade_execution.add_argument("--output-dir", default="reports", help="report output directory")
     trade_execution.add_argument("--write-db", help="optional sqlite db path to persist execution run metadata")
 
@@ -224,6 +226,7 @@ def build_parser() -> argparse.ArgumentParser:
     market_write.add_argument("--output", required=True, help="target json path")
     market_fetch = market_sub.add_parser("fetch", help="fetch a live broad market snapshot")
     market_fetch.add_argument("--json", action="store_true", help="print JSON instead of formatted text")
+    market_fetch.add_argument("--output", help="optional target json path for the fetched snapshot")
 
     session = subparsers.add_parser("session", help="run a shared-snapshot multi-report session")
     session_sub = session.add_subparsers(dest="session_command", required=True)
@@ -347,10 +350,12 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
 
     if args.command == "briefing":
         ledger_path = args.ledger or (None if args.db else resolve_default_input_path("ledger"))
+        pending_orders_path = args.pending_orders or resolve_default_input_path("pending_orders")
         targets_path = args.targets or resolve_default_input_path("targets")
-        state, snapshots, market_snapshot, _, _, resolved_targets = prepare_analysis_context(
+        state, snapshots, market_snapshot, resolved_pending_orders, _, resolved_targets = prepare_analysis_context(
             ledger_path=ledger_path,
             db_path=args.db,
+            pending_orders_path=pending_orders_path,
             transactions_path=args.transactions,
             targets_path=targets_path,
             target_style=args.target_style,
@@ -358,18 +363,31 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             include_market_snapshot=True,
         )
         assert market_snapshot is not None
+        enhancement = build_briefing_enhancement(
+            state.positions,
+            snapshots,
+            pending_orders=state.pending_orders,
+            target_profiles=state.target_profiles,
+        )
         markdown = render_daily_briefing(
             state.positions,
             snapshots,
             source_name="东方财富 fundgz / pingzhongdata / fundf10",
             market_snapshot=market_snapshot,
+            enhancement=enhancement,
         )
         report_path = write_briefing_report(markdown, args.output_dir)
         print(f"report: {report_path}")
         print(f"analysis_mode: {analysis_mode}")
         print(f"portfolio_source: {state.source_path}")
+        if resolved_pending_orders:
+            print(f"pending_orders_source: {resolved_pending_orders}")
         if resolved_targets:
             print(f"targets_source: {resolved_targets}")
+        if enhancement.warnings:
+            print("briefing_warnings:")
+            for item in enhancement.warnings:
+                print(f"- {item}")
         print(f"funds: {len(snapshots)}")
         return 0
 
@@ -444,6 +462,7 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
                 allow_sell=args.allow_sell,
                 focus_funds=_parse_csv_values(args.focus_funds),
                 focus_boards=_parse_csv_values(args.focus_boards),
+                market_snapshot_path=args.market_snapshot,
                 simulate_time=args.simulate_time,
             )
         )
@@ -664,6 +683,9 @@ def _run_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> i
             return 0
         if args.market_command == "fetch":
             snapshot = BroadMarketClient().fetch_snapshot()
+            if args.output:
+                written = write_market_snapshot(args.output, snapshot)
+                print(f"output: {written.resolve()}")
             if args.json:
                 print(json.dumps(market_snapshot_to_dict(snapshot), ensure_ascii=False, indent=2))
             else:

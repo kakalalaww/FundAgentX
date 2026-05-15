@@ -17,9 +17,19 @@ tmp-review/
 data/holdings_*_held.csv
 data/holdings_*_post_confirm*.csv
 data/pending_orders_*.csv
+data/transactions_*.csv
 
 reports/fund_briefing_*.md
 reports/portfolio_report_*.md
 reports/rebalance_plan_*.md
 reports/market_tactical_report_*.md
 reports/portfolio_market_report_*.md
+reports/advisor_report_*.md
+reports/holdings_sync_*.md
+reports/market_snapshot*.json
+reports/retrospective_*.md
+reports/trade_execution_*.md
+reports/trade_execution_detailed_*.md
+reports/trade_execution_observability_*.json
+reports/script-smoke*/
+reports/session-smoke*/

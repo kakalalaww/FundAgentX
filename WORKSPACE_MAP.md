@@ -23,6 +23,24 @@ python -m fund_agent doctor --json
 python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast
 ```
 
+指数基金尾盘执行必须先确认跟踪指数口径，再看板块辅助口径。特别是：
+
+- `025832 天弘中证电网设备主题指数A` 的主口径是 `931994 电网设备主题（中证电网设备主题指数）`
+- `BK0457 电网设备` 只能作为东财板块辅助观察，不能替代 `931994`
+- 当前持仓的完整主口径矩阵在 `docs/trade_execution_contract.md`，包括沪深300、黄金、储能电池和两个纳指 QDII 袖子
+- 若本地板块/成分股接口失败，必须降级到东财 Web/WAP/push2 快照或浏览器核验，不能把接口失败当作判断终点
+
+完整执行契约见 [docs/trade_execution_contract.md](/D:/fund-workspace/docs/trade_execution_contract.md)。新线程涉及尾盘交易、数据源异常或手动订单录入时，必须按这份契约核对主口径、数据降级、Tushare 时效和 15:00 截止规则。
+
+本轮对话暴露的问题和 prompt v2 升级记录见 [docs/conversation_review_20260515_prompt_upgrade.md](/D:/fund-workspace/docs/conversation_review_20260515_prompt_upgrade.md)。如果新线程再次遇到“接口拿不到、板块和指数口径冲突、是否用代理 ETF”的问题，先按这份复盘里的规则处理。
+
+若实时接口抖动，优先先固化同一份市场快照再执行：
+
+```powershell
+python -m fund_agent market-state fetch --output reports\market_snapshot_tail_close.json --json
+python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast --market-snapshot reports\market_snapshot_tail_close.json
+```
+
 不要跳过这一步后直接即兴拼 `briefing + theme-board + 手工脑补`。
 
 ## 统一入口
@@ -37,7 +55,10 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 ### 2. 交易执行
 
 - `python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast`
+- `python -m fund_agent market-state fetch --output reports\market_snapshot_tail_close.json --json`
+- `python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast --market-snapshot reports\market_snapshot_tail_close.json`
 - `.\scripts\trade-execution.ps1 -SimulateTime 14:52 -NewCash 2000 -Fast`
+- `.\scripts\trade-execution.ps1 -SimulateTime 14:52 -NewCash 2000 -Fast -MarketSnapshot reports\market_snapshot_tail_close.json`
 
 这是尾盘执行唯一优先入口。
 
@@ -54,10 +75,23 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 
 ### 3. 盘中简报与结构分析
 
-- `python -m fund_agent briefing --ledger <path> --fast`
+- `python -m fund_agent briefing --fast`
+- `python -m fund_agent briefing --ledger <path> --pending-orders <path> --targets <path> --fast`
 - `python -m fund_agent advisor --ledger <path> --pending-orders <path>`
 - `python -m fund_agent diagnose --ledger <path>`
 - `python -m fund_agent rebalance --ledger <path> --targets <path> --new-cash 2000`
+
+`briefing` 现在是增强版默认入口，必须输出：
+
+- 组合层总览：已确认总成本/市值、今日组合涨跌幅、今日估算盈亏、今日亏损占本金比例、待确认买入、确认后预估结构
+- 今日损益归因：每只基金今日估算涨跌、估算盈亏、净损益贡献、亏损贡献、当前权重、成本线状态
+- 主口径与趋势量能矩阵：每只基金的主口径、场内代理、涨跌幅、成交额、MA5/MA10/MA20、20日高低位置、20日异常排名、成交额较5日均额
+- 成本线与仓位纪律：确认净值/估算净值/成本净值、确认距成本线、估算距成本线、是否确认跌破或盘中估算跌破、首次/连续/再度跌破状态、当前权重、目标权重、偏离目标、是否继续吃新钱
+- 已确认 vs 待确认 vs 确认后结构：尤其要反映当天手动加仓和在途订单
+- 风险暴露拆分：A股权益、主题成长/新能源链、宽基、黄金/商品、纳指/QDII美元资产；`025832` 与 `021033` 必须标注相关性，不得当成完全独立分散
+- QDII 专项：`270042/000834` 必须补场内代理，并标出纳指100、美元离岸人民币或美元人民币中间价、ETF IOPV、ETF折溢价、代理偏离真实NAV判断；不能只写“需补充核验”
+
+如果这些章节缺失，视为工具链缺陷，不允许把报告当成完整分析。
 
 ### 4. 主题/板块确认
 
@@ -150,10 +184,18 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 - `moneyflow_ths`
 - `fund_daily`
 
-当前只是已探测，还未进入主链路的端点：
+当前已验证可用，但暂未进入主交易链路的端点：
 
+- `moneyflow`
 - `moneyflow_dc`
+- `moneyflow_ind_dc`
+- `margin_detail`
+- `hk_hold`
+- `top_list`
 - `fund_share`
+- `fund_nav`
+- `fund_manager`
+- `fund_portfolio`
 - `ths_member`
 - `ths_index`
 - `top_inst`
@@ -161,6 +203,10 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 - `cyq_chips`
 - `stk_holdernumber`
 - `top10_holders`
+
+当前已验证但权限不足的端点：
+
+- `rt_etf_sz_iopv`
 
 ### P5 可选增强环境
 
@@ -203,7 +249,15 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 
 ### 已探测未接入
 
+- `moneyflow`
 - `moneyflow_dc`
+- `moneyflow_ind_dc`
+- `margin_detail`
+- `hk_hold`
+- `top_list`
+- `fund_nav`
+- `fund_manager`
+- `fund_portfolio`
 - `fund_share`
 - `ths_member`
 - `ths_index`
@@ -213,7 +267,13 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 - `stk_holdernumber`
 - `top10_holders`
 
-这些数据有价值，但现在不能被新线程误认为“已经是交易执行开关”。
+这些数据都已在当前私有 Tushare 里验证可调，但现在不能被新线程误认为“已经是交易执行开关”。
+
+### 已验证但权限不足
+
+- `rt_etf_sz_iopv`
+
+这个端点当前返回权限不足，不应进入任何默认链路。
 
 ## 默认路由
 
@@ -250,13 +310,19 @@ python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fas
 优先：
 
 ```powershell
-python -m fund_agent briefing --ledger <path> --fast
+python -m fund_agent briefing --fast
+```
+
+默认会自动读取最新持仓、最新待确认订单和目标配置。若需要固定输入，使用：
+
+```powershell
+python -m fund_agent briefing --ledger <path> --pending-orders <path> --targets <path> --fast
 ```
 
 如果要同一份市场快照下同时产出多份报告，再走：
 
 ```powershell
-python -m fund_agent session run --ledger <path> --pending-orders <path> --targets <path> --fast
+python -m fund_agent session run --fast
 ```
 
 ### 组合结构与预期状态
@@ -276,10 +342,10 @@ python -m fund_agent diagnose --ledger <path>
 ## 禁止即兴发挥
 
 - 新线程先看 `workspace-map` 或 `doctor`，不要直接拍脑袋拼链路
-- 同日尾盘动作优先走 `trade-execution`
+- 同日尾盘动作优先走 `trade-execution`，但工具失败不是事实失败；必须围绕同一决策问题按执行契约换路取证
 - `trade-execution` 生成的 `run_id`、执行报告和 observability 文件要保留，并在确认后/次日用 `execution-review` 回写闭环
 - Probe-only 的 Tushare 端点不能直接拿来当交易硬开关
-- 关键实时字段缺失且会影响方向判断时，必须降级为 `只做计划不执行`
+- 关键实时字段缺失且会影响方向判断时，先尝试同源 Web/WAP/push2、浏览器或等价公开源；只有主口径在合理路径下仍不可得，才降级为 `只做计划不执行`
 - 本地账本与待确认订单是组合真相，外部数据只做增强
 
 ## 速度优化原则

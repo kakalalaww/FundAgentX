@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 
-from .briefing import render_daily_briefing
+from .briefing import build_briefing_enhancement, render_daily_briefing
 from .datasource import EastmoneyClient
 from .market_snapshot import BroadMarketClient, market_snapshot_to_dict
 from .planning import build_rebalance_plan
@@ -88,11 +88,18 @@ def run_session(
         rebalance_report_path = str(write_rebalance_report(plan, target_dir))
 
     if with_briefing:
+        enhancement = build_briefing_enhancement(
+            state.positions,
+            snapshots,
+            pending_orders=state.pending_orders,
+            target_profiles=state.target_profiles,
+        )
         markdown = render_daily_briefing(
             state.positions,
             snapshots,
             source_name="东方财富 fundgz / pingzhongdata / fundf10",
             market_snapshot=market_snapshot,
+            enhancement=enhancement,
         )
         briefing_report_path = str(write_briefing_report(markdown, target_dir))
 

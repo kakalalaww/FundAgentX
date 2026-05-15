@@ -34,6 +34,27 @@ class WorkspaceMapTest(unittest.TestCase):
         self.assertIn("trade-execution", text)
         self.assertIn("No Improvisation", text)
 
+    def test_workspace_map_contains_briefing_contract(self) -> None:
+        payload = build_workspace_map()
+        sections = {item["section"]: item for item in payload["briefing_contract"]}
+
+        self.assertIn("成本线与仓位纪律", sections)
+        self.assertIn("QDII 专项", sections)
+        self.assertIn("confirmed_nav", sections["成本线与仓位纪律"]["required_fields"])
+        self.assertIn("estimated_nav", sections["成本线与仓位纪律"]["required_fields"])
+        self.assertIn("etf_premium_or_discount", sections["QDII 专项"]["required_fields"])
+        matrix = sections["主口径与趋势量能矩阵"]["primary_matrix"]
+        self.assertIn("931994", matrix["025832"])
+        self.assertIn("C级代理", matrix["270042"])
+
+    def test_execution_contract_prevents_tool_path_lock_in(self) -> None:
+        with open("docs/trade_execution_contract.md", "r", encoding="utf-8") as handle:
+            text = handle.read()
+
+        self.assertIn("Tools are preferred routes, not the only truth", text)
+        self.assertIn("Evidence Quality Grades", text)
+        self.assertIn("Primary signal is unavailable across reasonable routes", text)
+
 
 if __name__ == "__main__":
     unittest.main()

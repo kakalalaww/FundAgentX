@@ -4,6 +4,8 @@ import unittest
 from datetime import date
 from unittest.mock import patch
 
+import pandas as pd
+
 from fund_agent.board_watch import EastmoneyBoardClient, build_fund_board_link, build_history_compare, build_representative_stock_flow
 from fund_agent.models import FundHolding, FundSnapshot
 
@@ -116,6 +118,41 @@ class BuildSnapshotReuseTest(unittest.TestCase):
             client.build_snapshot("BK0457", fund_code="025832", fund_snapshot=snapshot)
 
         fetch_snapshot.assert_not_called()
+
+    def test_attach_tushare_theme_context_accepts_column_aliases(self) -> None:
+        client = EastmoneyBoardClient()
+        snapshot = FundSnapshot(
+            code="025832",
+            name="天弘中证电网设备主题指数A",
+            fund_type="权益指数",
+            latest_nav_date=date(2026, 5, 8),
+            latest_nav=1.43,
+            estimated_nav=1.4295,
+            estimated_change_pct=-0.31,
+            estimated_time=None,
+            top_holdings=(),
+        )
+        pro = type(
+            "Pro",
+            (),
+            {
+                "moneyflow_cnt_ths": lambda self, **_: pd.DataFrame([{"code": "885311.TI", "concept_name": "智能电网", "pct_chg": 1.2, "net_mf_amount": 3.4}]),
+                "moneyflow_ind_ths": lambda self, **_: pd.DataFrame([{"name": "电力设备", "pct_chg": -0.5, "net_mf_amount": -2.0}]),
+                "fund_daily": lambda self, **_: pd.DataFrame(),
+            },
+        )()
+        target: dict[str, object] = {}
+        errors: list[str] = []
+        with (
+            patch("fund_agent.board_watch.has_tushare_credentials", return_value=True),
+            patch("fund_agent.board_watch.init_tushare_pro", return_value=pro),
+        ):
+            client._attach_tushare_theme_context(target, snapshot, [], errors)
+
+        self.assertEqual(errors, [])
+        context = target["tushare_theme_context"]
+        self.assertEqual(context["concept_flow"]["ts_code"], "885311.TI")
+        self.assertEqual(context["industry_flow"]["industry"], "电力设备")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,35 @@
 # Prompt Index
 
+## V2 基线
+
+2026-05-15 后，本目录 prompt 已升级为 v2 基线。使用任何交易、组合、主题、轮动、新仓或周复盘 prompt 前，默认先按工作区规则自检：
+
+```powershell
+python -m fund_agent workspace-map --json
+python -m fund_agent doctor --json
+```
+
+若任务是当日尾盘交易，优先使用统一入口：
+
+```powershell
+python -m fund_agent trade-execution --simulate-time 14:52 --new-cash 2000 --fast
+```
+
+核心修正见：
+
+- [docs/trade_execution_contract.md](/D:/fund-workspace/docs/trade_execution_contract.md)
+- [docs/conversation_review_20260515_prompt_upgrade.md](/D:/fund-workspace/docs/conversation_review_20260515_prompt_upgrade.md)
+
+通用硬规则：
+
+- 工具失败不是事实失败；缺数前必须换路取证。
+- 当前持仓必须逐只分析主口径/场内代理矩阵。
+- `025832 天弘中证电网设备主题指数A` 必须先看 `931994 电网设备主题（中证电网设备主题指数）`，再看 `560390 电网设备ETF易方达` 和 `BK0457 电网设备`。
+- 场内 ETF 代理是 C 级证据：可以支持方向判断，不能单独支持激进新增风险。
+- No Trade 输出也必须覆盖全部当前持仓。
+- 日报/简报不能只输出基金估算涨跌；必须包含组合层总览、今日损益归因、主口径与趋势量能矩阵、成本线与仓位纪律、已确认 vs 待确认 vs 确认后结构、风险暴露拆分、QDII 专项。
+- 新线程质检日报能力时，优先运行 `python -m fund_agent briefing --fast`，并检查报告是否覆盖 `025832/110020/000216/021033/270042/000834` 全部主口径矩阵。
+
 ## 核心执行
 
 - [综合分析核心prompt.md](/D:/fund-workspace/prompt/综合分析核心prompt.md)

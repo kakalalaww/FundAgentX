@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import json
 import math
 import time
 from dataclasses import asdict, replace
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import requests
@@ -28,9 +30,13 @@ DEFAULT_INDEX_DEFS: dict[str, tuple[str, str]] = {
 }
 
 DEFAULT_STOCK_HOSTS: tuple[str, ...] = (
+    "https://push2delay.eastmoney.com/api/qt/stock/get",
     "https://push2.eastmoney.com/api/qt/stock/get",
     "https://82.push2.eastmoney.com/api/qt/stock/get",
     "https://33.push2.eastmoney.com/api/qt/stock/get",
+    "https://16.push2.eastmoney.com/api/qt/stock/get",
+    "https://66.push2.eastmoney.com/api/qt/stock/get",
+    "https://68.push2.eastmoney.com/api/qt/stock/get",
 )
 
 DEFAULT_BREADTH_HOSTS: tuple[str, ...] = (
@@ -68,6 +74,7 @@ class BroadMarketClient:
         self.tencent_rank_url = str(market_settings.get("tencent_rank_url", DEFAULT_TENCENT_RANK_URL))
         self.snapshot_cache_ttl_seconds = max(0, int(market_settings.get("snapshot_cache_ttl_seconds", 30)))
         self.breadth_cache_ttl_seconds = max(0, int(market_settings.get("breadth_cache_ttl_seconds", 20)))
+        self.breadth_min_coverage = float(market_settings.get("breadth_min_coverage", 0.995))
         self.index_defs = dict(DEFAULT_INDEX_DEFS)
         self.tencent_index_defs = dict(DEFAULT_TENCENT_INDEX_DEFS)
         self._snapshot_cached_at: datetime | None = None
@@ -125,6 +132,7 @@ class BroadMarketClient:
             previous_5d_amount_yuan=amount_history,
             theme_contexts=theme_contexts,
             warnings=tuple(warnings),
+            source_tag="live",
         )
         if self.snapshot_cache_ttl_seconds > 0:
             self._snapshot_cached_at = now
@@ -135,16 +143,40 @@ class BroadMarketClient:
         pro = init_tushare_pro()
         warnings: list[str] = []
 
-        market_df = pro.moneyflow_mkt_dc(start_date=_today(), end_date=_today())
+        market_df, market_trade_date = self._fetch_latest_tushare_frame(
+            pro.moneyflow_mkt_dc,
+            date_param_style="trade_date",
+            max_lookback_days=7,
+        )
         market_flow = self._build_market_flow_signal(market_df)
+        if market_trade_date and market_trade_date != _days_ago(0):
+            warnings.append(f"market_moneyflow_lagged_to:{market_trade_date}")
 
-        hsgt_df = pro.moneyflow_hsgt(start_date=_today(), end_date=_today())
+        hsgt_df, hsgt_trade_date = self._fetch_latest_tushare_frame(
+            pro.moneyflow_hsgt,
+            date_param_style="range",
+            max_lookback_days=7,
+        )
         northbound_signal = self._build_hsgt_signal(hsgt_df)
         if northbound_signal is None:
-            warnings.append("northbound_flow_same_day_unavailable")
+            warnings.append("northbound_flow_unavailable")
+        elif hsgt_trade_date and hsgt_trade_date != _days_ago(0):
+            warnings.append(f"northbound_flow_lagged_to:{hsgt_trade_date}")
 
-        concept_df = pro.moneyflow_cnt_ths(trade_date=_today())
-        industry_df = pro.moneyflow_ind_ths(trade_date=_today())
+        concept_df, concept_trade_date = self._fetch_latest_tushare_frame(
+            pro.moneyflow_cnt_ths,
+            date_param_style="trade_date",
+            max_lookback_days=7,
+        )
+        industry_df, industry_trade_date = self._fetch_latest_tushare_frame(
+            pro.moneyflow_ind_ths,
+            date_param_style="trade_date",
+            max_lookback_days=7,
+        )
+        if concept_trade_date and concept_trade_date != _days_ago(0):
+            warnings.append(f"concept_flow_lagged_to:{concept_trade_date}")
+        if industry_trade_date and industry_trade_date != _days_ago(0):
+            warnings.append(f"industry_flow_lagged_to:{industry_trade_date}")
 
         theme_contexts: dict[str, ThemeTacticalContext] = {}
         for fund_code, entry in DEFAULT_THEME_REGISTRY.items():
@@ -197,6 +229,9 @@ class BroadMarketClient:
                     f"fallback={_compact_error(fallback_exc)}"
                 )
         return quotes, warnings
+
+    def fetch_index_quote_by_secid(self, label: str, secid: str, symbol: str | None = None) -> IndexQuote:
+        return self._fetch_eastmoney_index_quote(label, secid, symbol or secid)
 
     def fetch_market_breadth(self) -> MarketBreadth:
         now = datetime.now()
@@ -270,8 +305,12 @@ class BroadMarketClient:
                 time.sleep(self.pause_seconds)
 
         deduped_rows = self._dedupe_rows(all_rows)
+        warnings: list[str] = []
         if total and len(deduped_rows) < total:
-            raise RuntimeError(f"breadth pagination incomplete: rows={len(deduped_rows)} total={total}")
+            coverage = len(deduped_rows) / total
+            if coverage < self.breadth_min_coverage:
+                raise RuntimeError(f"breadth pagination incomplete: rows={len(deduped_rows)} total={total}")
+            warnings.append(f"breadth_pagination_partial_accepted: rows={len(deduped_rows)} total={total} coverage={coverage:.4f}")
 
         up_count = 0
         down_count = 0
@@ -310,7 +349,7 @@ class BroadMarketClient:
             limit_down_count=limit_down_count,
             amount_total_yuan=amount_total_yuan,
             source="eastmoney_clist_paged",
-            warnings=(),
+            warnings=tuple(warnings),
         )
 
     def fetch_market_breadth_from_tencent(self) -> MarketBreadth:
@@ -337,8 +376,12 @@ class BroadMarketClient:
                 time.sleep(self.tencent_pause_seconds)
 
         deduped_rows = self._dedupe_tencent_rows(all_rows)
+        warnings: list[str] = []
         if total and len(deduped_rows) < total:
-            raise RuntimeError(f"tencent breadth pagination incomplete: rows={len(deduped_rows)} total={total}")
+            coverage = len(deduped_rows) / total
+            if coverage < self.breadth_min_coverage:
+                raise RuntimeError(f"tencent breadth pagination incomplete: rows={len(deduped_rows)} total={total}")
+            warnings.append(f"tencent_breadth_pagination_partial_accepted: rows={len(deduped_rows)} total={total} coverage={coverage:.4f}")
 
         up_count = 0
         down_count = 0
@@ -378,7 +421,7 @@ class BroadMarketClient:
             limit_down_count=limit_down_count,
             amount_total_yuan=amount_total_yuan,
             source="tencent_rank_paged",
-            warnings=(),
+            warnings=tuple(warnings),
         )
 
     def fetch_recent_total_amount_history(self, *, days: int = 5) -> dict[str, float]:
@@ -618,8 +661,8 @@ class BroadMarketClient:
         if df is None or df.empty:
             return None
         row = df.iloc[0]
-        north_money = _safe_float(row.get("north_money"))
-        south_money = _safe_float(row.get("south_money"))
+        north_money = _row_get_float(row, ("north_money", "northbound_money", "ggt_ss", "ggt_sz"))
+        south_money = _row_get_float(row, ("south_money", "southbound_money"))
         signal = "neutral"
         if north_money is not None:
             if north_money <= self.strategy_profile.northbound_risk_off_yi:
@@ -636,8 +679,8 @@ class BroadMarketClient:
             metrics={
                 "north_money": north_money,
                 "south_money": south_money,
-                "hgt": _safe_float(row.get("hgt")),
-                "sgt": _safe_float(row.get("sgt")),
+                "hgt": _row_get_float(row, ("hgt", "sh_hgt")),
+                "sgt": _row_get_float(row, ("sgt", "sz_hgt")),
             },
         )
 
@@ -645,12 +688,15 @@ class BroadMarketClient:
     def _build_concept_flow_signal(entry: ThemeRegistryEntry, df: Any) -> TacticalSignal | None:
         if df is None or df.empty or not entry.ths_concept_codes:
             return None
-        subset = df[df["ts_code"].astype(str).isin(entry.ths_concept_codes)]
+        code_column = _first_existing_column(df, ("ts_code", "code", "concept_code", "index_code"))
+        if code_column is None:
+            return None
+        subset = df[df[code_column].astype(str).isin(entry.ths_concept_codes)]
         if subset.empty:
             return None
-        row = subset.sort_values(by="net_amount", ascending=False).iloc[0]
-        net_amount = _safe_float(row.get("net_amount"))
-        pct_change = _safe_float(row.get("pct_change"))
+        row = _sort_by_first_existing(subset, ("net_amount", "net_mf_amount", "net_buy_amount")).iloc[0]
+        net_amount = _row_get_float(row, ("net_amount", "net_mf_amount", "net_buy_amount"))
+        pct_change = _row_get_float(row, ("pct_change", "pct_chg", "change_pct"))
         signal = _classify_theme_signal(net_amount=net_amount, pct_change=pct_change)
         return TacticalSignal(
             name="theme_concept_flow",
@@ -659,17 +705,17 @@ class BroadMarketClient:
             as_of=datetime.now(),
             signal=signal,
             summary=(
-                f"{row.get('name', entry.theme_name)} 概念净流入 {net_amount if net_amount is not None else 'n/a'} 亿，"
+                f"{_row_get_str(row, ('name', 'concept_name'), entry.theme_name)} 概念净流入 {net_amount if net_amount is not None else 'n/a'} 亿，"
                 f"涨跌 {pct_change if pct_change is not None else 'n/a'}%"
             ),
             metrics={
-                "ts_code": str(row.get("ts_code") or ""),
+                "ts_code": _row_get_str(row, ("ts_code", "code", "concept_code", "index_code")),
                 "net_amount": net_amount,
                 "pct_change": pct_change,
-                "lead_stock": str(row.get("lead_stock") or ""),
-                "company_num": _safe_float(row.get("company_num")),
-                "net_buy_amount": _safe_float(row.get("net_buy_amount")),
-                "net_sell_amount": _safe_float(row.get("net_sell_amount")),
+                "lead_stock": _row_get_str(row, ("lead_stock", "leading_stock")),
+                "company_num": _row_get_float(row, ("company_num", "stock_num")),
+                "net_buy_amount": _row_get_float(row, ("net_buy_amount", "buy_amount")),
+                "net_sell_amount": _row_get_float(row, ("net_sell_amount", "sell_amount")),
             },
         )
 
@@ -677,12 +723,15 @@ class BroadMarketClient:
     def _build_industry_flow_signal(entry: ThemeRegistryEntry, df: Any) -> TacticalSignal | None:
         if df is None or df.empty or not entry.ths_industry_keywords:
             return None
-        subset = df[df["industry"].astype(str).apply(lambda value: any(keyword in value for keyword in entry.ths_industry_keywords))]
+        industry_column = _first_existing_column(df, ("industry", "name", "industry_name", "index_name"))
+        if industry_column is None:
+            return None
+        subset = df[df[industry_column].astype(str).apply(lambda value: any(keyword in value for keyword in entry.ths_industry_keywords))]
         if subset.empty:
             return None
-        row = subset.sort_values(by="net_amount", ascending=False).iloc[0]
-        net_amount = _safe_float(row.get("net_amount"))
-        pct_change = _safe_float(row.get("pct_change"))
+        row = _sort_by_first_existing(subset, ("net_amount", "net_mf_amount", "net_buy_amount")).iloc[0]
+        net_amount = _row_get_float(row, ("net_amount", "net_mf_amount", "net_buy_amount"))
+        pct_change = _row_get_float(row, ("pct_change", "pct_chg", "change_pct"))
         signal = _classify_theme_signal(net_amount=net_amount, pct_change=pct_change)
         return TacticalSignal(
             name="theme_industry_flow",
@@ -691,19 +740,37 @@ class BroadMarketClient:
             as_of=datetime.now(),
             signal=signal,
             summary=(
-                f"{row.get('industry', entry.theme_name)} 行业净流入 {net_amount if net_amount is not None else 'n/a'} 亿，"
+                f"{_row_get_str(row, ('industry', 'name', 'industry_name', 'index_name'), entry.theme_name)} 行业净流入 {net_amount if net_amount is not None else 'n/a'} 亿，"
                 f"涨跌 {pct_change if pct_change is not None else 'n/a'}%"
             ),
             metrics={
-                "ts_code": str(row.get("ts_code") or ""),
+                "ts_code": _row_get_str(row, ("ts_code", "code", "index_code")),
                 "net_amount": net_amount,
                 "pct_change": pct_change,
-                "lead_stock": str(row.get("lead_stock") or ""),
-                "company_num": _safe_float(row.get("company_num")),
-                "net_buy_amount": _safe_float(row.get("net_buy_amount")),
-                "net_sell_amount": _safe_float(row.get("net_sell_amount")),
+                "lead_stock": _row_get_str(row, ("lead_stock", "leading_stock")),
+                "company_num": _row_get_float(row, ("company_num", "stock_num")),
+                "net_buy_amount": _row_get_float(row, ("net_buy_amount", "buy_amount")),
+                "net_sell_amount": _row_get_float(row, ("net_sell_amount", "sell_amount")),
             },
         )
+
+    @staticmethod
+    def _fetch_latest_tushare_frame(call: Any, *, date_param_style: str, max_lookback_days: int) -> tuple[Any, str | None]:
+        last_frame: Any = None
+        last_trade_date: str | None = None
+        for offset in range(0, max_lookback_days + 1):
+            trade_date = _days_ago(offset)
+            if date_param_style == "range":
+                frame = call(start_date=trade_date, end_date=trade_date)
+            elif date_param_style == "trade_date":
+                frame = call(trade_date=trade_date)
+            else:
+                raise ValueError(f"unsupported tushare date_param_style: {date_param_style}")
+            last_frame = frame
+            last_trade_date = trade_date
+            if frame is not None and not frame.empty:
+                return frame, trade_date
+        return last_frame, last_trade_date
 
     @staticmethod
     def _merge_market_and_hsgt_signal(
@@ -819,7 +886,82 @@ def market_snapshot_to_dict(snapshot: BroadMarketSnapshot) -> dict[str, Any]:
         "previous_5d_amount_yuan": snapshot.previous_5d_amount_yuan,
         "theme_contexts": theme_contexts,
         "warnings": list(snapshot.warnings),
+        "source_tag": snapshot.source_tag,
     }
+
+
+def _deserialize_tactical_signal(payload: dict[str, Any] | None) -> TacticalSignal | None:
+    if not payload:
+        return None
+    as_of_raw = payload.get("as_of")
+    as_of = datetime.fromisoformat(str(as_of_raw)) if as_of_raw else None
+    return TacticalSignal(
+        name=str(payload.get("name", "")),
+        source=str(payload.get("source", "")),
+        trade_date=str(payload.get("trade_date") or "") or None,
+        as_of=as_of,
+        signal=str(payload.get("signal", "neutral")),
+        summary=str(payload.get("summary", "")),
+        metrics=dict(payload.get("metrics", {}) or {}),
+        warnings=tuple(str(item) for item in (payload.get("warnings", []) or [])),
+    )
+
+
+def _deserialize_theme_context(payload: dict[str, Any]) -> ThemeTacticalContext:
+    return ThemeTacticalContext(
+        fund_code=str(payload.get("fund_code", "")),
+        theme_name=str(payload.get("theme_name", "")),
+        board_code=str(payload.get("board_code") or "") or None,
+        board_name=str(payload.get("board_name") or "") or None,
+        market_flow=_deserialize_tactical_signal(payload.get("market_flow")),
+        concept_flow=_deserialize_tactical_signal(payload.get("concept_flow")),
+        industry_flow=_deserialize_tactical_signal(payload.get("industry_flow")),
+        representative_flow=_deserialize_tactical_signal(payload.get("representative_flow")),
+        proxy_etf_flow=_deserialize_tactical_signal(payload.get("proxy_etf_flow")),
+        warnings=tuple(str(item) for item in (payload.get("warnings", []) or [])),
+    )
+
+
+def load_market_snapshot(path: str | Path) -> BroadMarketSnapshot:
+    json_path = Path(path)
+    if not json_path.exists():
+        raise FileNotFoundError(f"market snapshot file not found: {json_path}")
+    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    indices = {
+        str(label): IndexQuote(**quote)
+        for label, quote in (payload.get("indices", {}) or {}).items()
+    }
+    breadth_payload = payload.get("breadth")
+    breadth = MarketBreadth(**breadth_payload) if breadth_payload else None
+    market_flow = _deserialize_tactical_signal(payload.get("market_flow"))
+    theme_contexts = {
+        str(fund_code): _deserialize_theme_context(context)
+        for fund_code, context in (payload.get("theme_contexts", {}) or {}).items()
+    }
+    previous_amount = {
+        str(k): float(v)
+        for k, v in (payload.get("previous_5d_amount_yuan", {}) or {}).items()
+    }
+    return BroadMarketSnapshot(
+        generated_at=datetime.fromisoformat(str(payload["generated_at"])),
+        indices=indices,
+        breadth=breadth,
+        total_amount_yuan=_safe_float(payload.get("total_amount_yuan")),
+        avg_5d_amount_yuan=_safe_float(payload.get("avg_5d_amount_yuan")),
+        amount_vs_5d_pct=_safe_float(payload.get("amount_vs_5d_pct")),
+        market_flow=market_flow,
+        previous_5d_amount_yuan=previous_amount,
+        theme_contexts=theme_contexts,
+        warnings=tuple(str(item) for item in (payload.get("warnings", []) or [])),
+        source_tag=str(payload.get("source_tag", "file")),
+    )
+
+
+def write_market_snapshot(path: str | Path, snapshot: BroadMarketSnapshot) -> Path:
+    json_path = Path(path)
+    json_path.parent.mkdir(parents=True, exist_ok=True)
+    json_path.write_text(json.dumps(market_snapshot_to_dict(snapshot), ensure_ascii=False, indent=2), encoding="utf-8")
+    return json_path
 
 
 def _days_ago(days: int) -> str:
@@ -833,6 +975,38 @@ def _safe_float(value: object) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _first_existing_column(df: Any, candidates: tuple[str, ...]) -> str | None:
+    columns = set(getattr(df, "columns", ()))
+    for column in candidates:
+        if column in columns:
+            return column
+    return None
+
+
+def _sort_by_first_existing(df: Any, candidates: tuple[str, ...]) -> Any:
+    column = _first_existing_column(df, candidates)
+    if column is None:
+        return df
+    return df.sort_values(by=column, ascending=False)
+
+
+def _row_get_str(row: Any, candidates: tuple[str, ...], default: str = "") -> str:
+    for key in candidates:
+        value = row.get(key) if hasattr(row, "get") else None
+        if value not in (None, ""):
+            return str(value)
+    return default
+
+
+def _row_get_float(row: Any, candidates: tuple[str, ...]) -> float | None:
+    for key in candidates:
+        value = row.get(key) if hasattr(row, "get") else None
+        parsed = _safe_float(value)
+        if parsed is not None:
+            return parsed
+    return None
 
 
 def _scaled_float(value: object, scale: float) -> float | None:

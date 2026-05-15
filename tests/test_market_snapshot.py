@@ -4,6 +4,8 @@ from datetime import datetime, timedelta
 import unittest
 from unittest.mock import Mock, patch
 
+import pandas as pd
+
 from fund_agent.market_snapshot import BroadMarketClient
 from fund_agent.models import TacticalSignal, ThemeTacticalContext
 
@@ -52,6 +54,33 @@ class BroadMarketBreadthTest(unittest.TestCase):
         with patch.object(client, "_request_json", side_effect=[(page1, "https://example.test"), (page2, "https://example.test")]):
             with self.assertRaisesRegex(RuntimeError, "breadth pagination incomplete"):
                 client.fetch_market_breadth_from_eastmoney()
+
+    def test_fetch_market_breadth_accepts_high_coverage_partial_pagination(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"breadth_page_size": 2, "per_host_retries": 1, "breadth_min_coverage": 0.8}})
+        page1 = {
+            "data": {
+                "total": 5,
+                "diff": [
+                    {"f12": "000001", "f2": 10.0, "f3": 1.2, "f6": 1000},
+                    {"f12": "000002", "f2": 10.0, "f3": -2.5, "f6": 2000},
+                ],
+            }
+        }
+        page2 = {
+            "data": {
+                "total": 5,
+                "diff": [
+                    {"f12": "000003", "f2": 10.0, "f3": 0.0, "f6": 3000},
+                    {"f12": "000004", "f2": 10.0, "f3": 3.0, "f6": 4000},
+                ],
+            }
+        }
+        page3 = {"data": {"total": 5, "diff": []}}
+        with patch.object(client, "_request_json", side_effect=[(page1, "https://example.test"), (page2, "https://example.test"), (page3, "https://example.test")]):
+            breadth = client.fetch_market_breadth_from_eastmoney()
+
+        self.assertEqual(breadth.total_count, 4)
+        self.assertTrue(any("partial_accepted" in item for item in breadth.warnings))
 
     def test_fetch_market_breadth_falls_back_to_tencent(self) -> None:
         client = BroadMarketClient(settings={"market_snapshot": {"tencent_page_size": 2, "per_host_retries": 1}})
@@ -108,6 +137,36 @@ class BroadMarketBreadthTest(unittest.TestCase):
         self.assertEqual(quotes["上证"].pct_change, -1.52)
         self.assertEqual(quotes["上证"].amount_yuan, 1498116800000.0)
         self.assertTrue(any("fallback=tencent_quote" in item for item in warnings))
+
+    def test_fetch_primary_quote_can_use_push2delay_host(self) -> None:
+        client = BroadMarketClient(
+            settings={
+                "market_snapshot": {
+                    "per_host_retries": 1,
+                    "stock_hosts": ("https://push2delay.eastmoney.com/api/qt/stock/get",),
+                }
+            }
+        )
+        payload = {
+            "data": {
+                "f43": 348794,
+                "f48": 93687159082.0,
+                "f57": "931994",
+                "f58": "电网设备主题",
+                "f168": 444,
+                "f170": -324,
+                "f171": 468,
+            }
+        }
+        with patch.object(client, "_request_json", return_value=(payload, "https://push2delay.eastmoney.com/api/qt/stock/get")):
+            quote = client.fetch_index_quote_by_secid("电网设备主题", "2.931994", "931994")
+
+        self.assertEqual(quote.symbol, "931994")
+        self.assertEqual(quote.name, "电网设备主题")
+        self.assertEqual(quote.latest, 3487.94)
+        self.assertEqual(quote.pct_change, -3.24)
+        self.assertEqual(quote.amount_yuan, 93687159082.0)
+        self.assertEqual(quote.amplitude_pct, 4.68)
 
     def test_fetch_snapshot_attaches_tactical_signals(self) -> None:
         client = BroadMarketClient(settings={"market_snapshot": {"per_host_retries": 1}})
@@ -232,6 +291,78 @@ class BroadMarketBreadthTest(unittest.TestCase):
         signal = client._build_market_flow_signal(_Frame())
         self.assertIsNotNone(signal)
         self.assertEqual(signal.signal, "risk_on")
+
+    def test_tushare_theme_signal_accepts_column_aliases(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"per_host_retries": 1}})
+        entry = Mock()
+        entry.ths_concept_codes = ("885311.TI",)
+        entry.ths_industry_keywords = ("电力设备",)
+        entry.theme_name = "电网设备"
+
+        concept_signal = client._build_concept_flow_signal(
+            entry,
+            pd.DataFrame(
+                [
+                    {
+                        "code": "885311.TI",
+                        "concept_name": "智能电网",
+                        "pct_chg": 1.2,
+                        "net_mf_amount": 3.4,
+                    }
+                ]
+            ),
+        )
+        industry_signal = client._build_industry_flow_signal(
+            entry,
+            pd.DataFrame(
+                [
+                    {
+                        "name": "电力设备",
+                        "pct_chg": -0.5,
+                        "net_mf_amount": -2.0,
+                    }
+                ]
+            ),
+        )
+
+        self.assertIsNotNone(concept_signal)
+        self.assertEqual(concept_signal.metrics["ts_code"], "885311.TI")
+        self.assertEqual(concept_signal.metrics["net_amount"], 3.4)
+        self.assertIsNotNone(industry_signal)
+        self.assertEqual(industry_signal.signal, "confirmed_weakness")
+
+    def test_fetch_tactical_signals_uses_trade_date_for_market_moneyflow(self) -> None:
+        client = BroadMarketClient(settings={"market_snapshot": {"per_host_retries": 1}})
+        calls: dict[str, list[dict[str, object]]] = {
+            "market": [],
+            "hsgt": [],
+            "concept": [],
+            "industry": [],
+        }
+
+        class _Pro:
+            def moneyflow_mkt_dc(self, **kwargs: object) -> pd.DataFrame:
+                calls["market"].append(kwargs)
+                return pd.DataFrame([{"trade_date": "20260514", "net_amount": -100.0}])
+
+            def moneyflow_hsgt(self, **kwargs: object) -> pd.DataFrame:
+                calls["hsgt"].append(kwargs)
+                return pd.DataFrame([{"trade_date": "20260514", "north_money": 10.0}])
+
+            def moneyflow_cnt_ths(self, **kwargs: object) -> pd.DataFrame:
+                calls["concept"].append(kwargs)
+                return pd.DataFrame()
+
+            def moneyflow_ind_ths(self, **kwargs: object) -> pd.DataFrame:
+                calls["industry"].append(kwargs)
+                return pd.DataFrame()
+
+        with patch("fund_agent.market_snapshot.init_tushare_pro", return_value=_Pro()):
+            client.fetch_tactical_signals()
+
+        self.assertIn("trade_date", calls["market"][0])
+        self.assertNotIn("start_date", calls["market"][0])
+        self.assertIn("start_date", calls["hsgt"][0])
 
 
 if __name__ == "__main__":

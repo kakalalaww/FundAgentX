@@ -29,6 +29,38 @@ def _to_float(value: object, *, scale: float = 1.0) -> float | None:
         return None
 
 
+def _first_existing_column(df: Any, candidates: tuple[str, ...]) -> str | None:
+    columns = set(getattr(df, "columns", ()))
+    for column in candidates:
+        if column in columns:
+            return column
+    return None
+
+
+def _sort_by_first_existing(df: Any, candidates: tuple[str, ...]) -> Any:
+    column = _first_existing_column(df, candidates)
+    if column is None:
+        return df
+    return df.sort_values(by=column, ascending=False)
+
+
+def _row_get_str(row: Any, candidates: tuple[str, ...], default: str = "") -> str:
+    for key in candidates:
+        value = row.get(key) if hasattr(row, "get") else None
+        if value not in (None, ""):
+            return str(value)
+    return default
+
+
+def _row_get_float(row: Any, candidates: tuple[str, ...]) -> float | None:
+    for key in candidates:
+        value = row.get(key) if hasattr(row, "get") else None
+        parsed = _to_float(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _format_pct(value: float | None) -> str:
     if value is None:
         return "n/a"
@@ -523,35 +555,51 @@ class EastmoneyBoardClient:
         }
 
         try:
-            concept_df = pro.moneyflow_cnt_ths(trade_date=today)
+            concept_df = self._fetch_latest_tushare_frame(
+                pro.moneyflow_cnt_ths,
+                date_param_style="trade_date",
+                max_lookback_days=7,
+            )
             if entry.ths_concept_codes:
-                matched = concept_df[concept_df["ts_code"].astype(str).isin(entry.ths_concept_codes)]
+                code_column = _first_existing_column(concept_df, ("ts_code", "code", "concept_code", "index_code"))
+                if code_column is None:
+                    matched = None
+                else:
+                    matched = concept_df[concept_df[code_column].astype(str).isin(entry.ths_concept_codes)]
                 if matched is not None and not matched.empty:
-                    row = matched.iloc[0]
+                    row = _sort_by_first_existing(matched, ("net_amount", "net_mf_amount", "net_buy_amount")).iloc[0]
                     tushare_block["concept_flow"] = {
                         "trade_date": str(row.get("trade_date") or ""),
-                        "ts_code": str(row.get("ts_code") or ""),
-                        "name": str(row.get("name") or ""),
-                        "pct_change": _to_float(row.get("pct_change")),
-                        "net_amount": _to_float(row.get("net_amount")),
-                        "lead_stock": str(row.get("lead_stock") or ""),
+                        "ts_code": _row_get_str(row, ("ts_code", "code", "concept_code", "index_code")),
+                        "name": _row_get_str(row, ("name", "concept_name")),
+                        "pct_change": _row_get_float(row, ("pct_change", "pct_chg", "change_pct")),
+                        "net_amount": _row_get_float(row, ("net_amount", "net_mf_amount", "net_buy_amount")),
+                        "lead_stock": _row_get_str(row, ("lead_stock", "leading_stock")),
                     }
         except Exception as exc:
             errors.append(f"tushare_concept_flow_unavailable: {exc}")
 
         try:
-            industry_df = pro.moneyflow_ind_ths(trade_date=today)
+            industry_df = self._fetch_latest_tushare_frame(
+                pro.moneyflow_ind_ths,
+                date_param_style="trade_date",
+                max_lookback_days=7,
+            )
             if entry.ths_industry_keywords:
-                matched = industry_df[industry_df["industry"].astype(str).apply(lambda value: any(keyword in value for keyword in entry.ths_industry_keywords))]
+                industry_column = _first_existing_column(industry_df, ("industry", "name", "industry_name", "index_name"))
+                if industry_column is None:
+                    matched = None
+                else:
+                    matched = industry_df[industry_df[industry_column].astype(str).apply(lambda value: any(keyword in value for keyword in entry.ths_industry_keywords))]
                 if matched is not None and not matched.empty:
-                    row = matched.iloc[0]
+                    row = _sort_by_first_existing(matched, ("net_amount", "net_mf_amount", "net_buy_amount")).iloc[0]
                     tushare_block["industry_flow"] = {
                         "trade_date": str(row.get("trade_date") or ""),
-                        "ts_code": str(row.get("ts_code") or ""),
-                        "industry": str(row.get("industry") or ""),
-                        "pct_change": _to_float(row.get("pct_change")),
-                        "net_amount": _to_float(row.get("net_amount")),
-                        "lead_stock": str(row.get("lead_stock") or ""),
+                        "ts_code": _row_get_str(row, ("ts_code", "code", "index_code")),
+                        "industry": _row_get_str(row, ("industry", "name", "industry_name", "index_name")),
+                        "pct_change": _row_get_float(row, ("pct_change", "pct_chg", "change_pct")),
+                        "net_amount": _row_get_float(row, ("net_amount", "net_mf_amount", "net_buy_amount")),
+                        "lead_stock": _row_get_str(row, ("lead_stock", "leading_stock")),
                     }
         except Exception as exc:
             errors.append(f"tushare_industry_flow_unavailable: {exc}")
@@ -599,6 +647,22 @@ class EastmoneyBoardClient:
                 errors.append(f"tushare_representative_flow_unavailable: {exc}")
 
         snapshot["tushare_theme_context"] = tushare_block
+
+    @staticmethod
+    def _fetch_latest_tushare_frame(call: Any, *, date_param_style: str, max_lookback_days: int) -> Any:
+        last_frame: Any = None
+        for offset in range(0, max_lookback_days + 1):
+            trade_date = (date.today() - timedelta(days=offset)).strftime("%Y%m%d")
+            if date_param_style == "range":
+                frame = call(start_date=trade_date, end_date=trade_date)
+            elif date_param_style == "trade_date":
+                frame = call(trade_date=trade_date)
+            else:
+                raise ValueError(f"unsupported tushare date_param_style: {date_param_style}")
+            last_frame = frame
+            if frame is not None and not frame.empty:
+                return frame
+        return last_frame
 
     def _get_json(self, url: str, *, params: dict[str, str]) -> dict[str, Any]:
         response = self.session.get(url, params=params, timeout=self.timeout)

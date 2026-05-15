@@ -10,6 +10,8 @@
 
 ## 工作区与技能栈
 工作根目录：`D:\fund-workspace`
+新线程必须先读取 `WORKSPACE_MAP.md` 或运行 `python -m fund_agent workspace-map --json`，再运行 `python -m fund_agent doctor --json`。观察池涉及当前持仓或同类候选时，必须参考 `docs/trade_execution_contract.md` 的主口径矩阵。
+
 优先调用：
 1. `fund-daily-briefing`
 2. `fund-portfolio-diagnosis`
@@ -27,6 +29,8 @@
    - 触发条件
    - 撤销条件
 4. 不允许把显著重复的方向塞满池子
+5. 不允许把只有故事、没有可交易载体或主口径证据的方向放入 A 级。
+6. 当前持仓相关方向必须写明主口径/场内代理证据等级；只有 C 级证据的方向最多 B 级，D 级只能 C 级或移除。
 
 ## 强制输出结构
 按以下 `##` 小节输出：
@@ -40,6 +44,7 @@
 - 方向或基金
 - 当前状态
 - 为什么入池
+- 主口径/代理证据等级
 - 触发条件
 - 撤销条件
 - 优先级

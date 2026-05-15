@@ -95,6 +95,45 @@ class IndexQuote:
 
 
 @dataclass(frozen=True)
+class QuotePositionMetrics:
+    symbol: str
+    name: str
+    latest_close: float | None = None
+    latest_pct_change: float | None = None
+    latest_amount_yuan: float | None = None
+    ma5: float | None = None
+    ma10: float | None = None
+    ma20: float | None = None
+    distance_to_ma5_pct: float | None = None
+    distance_to_ma10_pct: float | None = None
+    distance_to_ma20_pct: float | None = None
+    high_20d: float | None = None
+    low_20d: float | None = None
+    distance_to_20d_high_pct: float | None = None
+    distance_to_20d_low_pct: float | None = None
+    amount_vs_5d_pct: float | None = None
+    pct_change_rank_20d: int | None = None
+    sample_size: int = 0
+    warning: str = ""
+
+
+@dataclass(frozen=True)
+class QDIIMarketSnapshot:
+    nasdaq100_latest: float | None = None
+    nasdaq100_pct_change: float | None = None
+    nasdaq100_time: datetime | None = None
+    usdcnh_latest: float | None = None
+    usdcnh_pct_change: float | None = None
+    usdcny_mid_latest: float | None = None
+    usdcny_mid_pct_change: float | None = None
+    fx_time: datetime | None = None
+    etf_discount_pct_by_fund: dict[str, float | None] = field(default_factory=dict)
+    etf_iopv_by_fund: dict[str, float | None] = field(default_factory=dict)
+    etf_updated_at_by_fund: dict[str, str] = field(default_factory=dict)
+    warnings: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
 class MarketBreadth:
     total_count: int
     up_count: int
@@ -179,6 +218,7 @@ class BroadMarketSnapshot:
     previous_5d_amount_yuan: dict[str, float] = field(default_factory=dict)
     theme_contexts: dict[str, ThemeTacticalContext] = field(default_factory=dict)
     warnings: tuple[str, ...] = ()
+    source_tag: str = "live"
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ param(
     [string]$SimulateTime = "",
     [string]$FocusFunds = "",
     [string]$FocusBoards = "",
+    [string]$MarketSnapshot = "",
     [switch]$Fast
 )
 
@@ -30,6 +31,7 @@ if ($Transactions) { $args += @("--transactions", $Transactions) }
 if ($SimulateTime) { $args += @("--simulate-time", $SimulateTime) }
 if ($FocusFunds) { $args += @("--focus-funds", $FocusFunds) }
 if ($FocusBoards) { $args += @("--focus-boards", $FocusBoards) }
+if ($MarketSnapshot) { $args += @("--market-snapshot", $MarketSnapshot) }
 if ($AllowSell) { $args += "--allow-sell" }
 if ($Fast) { $args += "--fast" }
 

@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from fund_agent.tushare_init import init_tushare_pro_with_private_endpoint
 from fund_agent.tushare_private import (
     DEFAULT_TUSHARE_HTTP_URL,
     WORKSPACE_TUSHARE_CONFIG_PATH,
@@ -53,6 +54,15 @@ class TusharePrivateTest(unittest.TestCase):
             self.assertTrue(has_tushare_credentials())
             self.assertEqual(resolve_tushare_http_url(), DEFAULT_TUSHARE_HTTP_URL)
             self.assertTrue(bool(resolve_tushare_token()))
+
+    def test_private_endpoint_initializer_sets_http_url(self) -> None:
+        pro = Mock()
+        with patch("fund_agent.tushare_init.ts.pro_api", return_value=pro) as pro_api:
+            result = init_tushare_pro_with_private_endpoint(token="token-1", http_url="http://private.test/")
+
+        pro_api.assert_called_once_with("token-1")
+        self.assertIs(result, pro)
+        self.assertEqual(pro._DataApi__http_url, "http://private.test/")
 
 
 if __name__ == "__main__":

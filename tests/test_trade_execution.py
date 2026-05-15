@@ -2,12 +2,21 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import subprocess
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from fund_agent.models import BroadMarketSnapshot, FundSnapshot, IndexQuote, MarketBreadth, TacticalSignal, ThemeTacticalContext
+from fund_agent.models import (
+    BroadMarketSnapshot,
+    FundSnapshot,
+    IndexQuote,
+    MarketBreadth,
+    PositionReport,
+    TacticalSignal,
+    ThemeTacticalContext,
+)
 from fund_agent.trade_execution import TradeExecutionConfig, persist_trade_execution_result, run_trade_execution
 
 
@@ -15,6 +24,22 @@ SH_TZ = ZoneInfo("Asia/Shanghai")
 
 
 class TradeExecutionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tracking_index_patcher = patch(
+            "fund_agent.trade_execution.BroadMarketClient.fetch_index_quote_by_secid",
+            return_value=_build_tracking_index_quote(),
+        )
+        self._tracking_index_patcher.start()
+        self._proxy_quote_patcher = patch(
+            "fund_agent.trade_execution._collect_proxy_etf_quotes",
+            return_value=({}, []),
+        )
+        self._proxy_quote_patcher.start()
+
+    def tearDown(self) -> None:
+        self._proxy_quote_patcher.stop()
+        self._tracking_index_patcher.stop()
+
     def test_after_1500_forces_plan_only(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             ledger_path, targets_path = _write_minimal_inputs(temp_dir)
@@ -134,6 +159,162 @@ class TradeExecutionTest(unittest.TestCase):
         self.assertIn(result.observability.block_stage, {"market_weak", "market_and_theme_weak"})
         self.assertTrue(result.observability.market_is_weak)
         self.assertGreaterEqual(result.observability.blocked_action_count, 0)
+
+    def test_thematic_index_fund_uses_tracking_index_before_board(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", return_value=_build_board_snapshot()),
+            ):
+                result = run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+
+        self.assertEqual(result.observability.block_stage, "market_and_theme_weak")
+        self.assertIn("主仓主口径/跟踪指数 电网设备主题(931994)", result.markdown)
+        self.assertIn("涨跌 -3.24%", result.markdown)
+        self.assertIn("主仓主口径", result.markdown)
+        self.assertIn("主仓主口径三者", result.markdown)
+
+    def test_execution_evidence_includes_per_fund_primary_quote_matrix(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", return_value=_build_board_snapshot()),
+            ):
+                result = run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+
+        self.assertIn("持仓基金主口径/场内代理矩阵", result.markdown)
+        self.assertIn("025832:跟踪指数 电网设备主题(931994)", result.markdown)
+        self.assertIn("；代理 电网设备ETF易方达(560390)=缺失", result.markdown)
+        self.assertIn("110020:跟踪指数", result.markdown)
+
+    def test_matrix_marks_proxy_same_as_primary_when_etf_is_the_primary_signal(self) -> None:
+        position = _build_position_report("000216", "华安黄金ETF联接A")
+        with patch(
+            "fund_agent.trade_execution.datetime",
+            wraps=datetime,
+        ):
+            from fund_agent.trade_execution import _build_primary_quote_matrix_evidence
+
+            matrix = _build_primary_quote_matrix_evidence(
+                [position],
+                {"000216": IndexQuote("518880", "黄金ETF华安", 7.038, -2.46, 6234000000.0, 5.0, 4.1)},
+                {"000216": IndexQuote("518880", "黄金ETF华安", 7.038, -2.46, 6234000000.0, 5.0, 4.1)},
+            )
+
+        self.assertIsNotNone(matrix)
+        assert matrix is not None
+        self.assertIn("000216:目标ETF 黄金ETF华安(518880)", matrix["value"])
+        self.assertIn("代理=同主口径", matrix["value"])
+
+    def test_missing_tactical_primary_quote_is_hard_missing_data(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", return_value=_build_board_snapshot()),
+                patch(
+                    "fund_agent.trade_execution.BroadMarketClient.fetch_index_quote_by_secid",
+                    side_effect=RuntimeError("primary quote source down"),
+                ),
+            ):
+                result = run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+
+        self.assertEqual(result.observability.block_stage, "missing_key_data")
+        self.assertTrue(any("主仓主口径缺失:025832" in item for item in result.observability.key_data_missing))
+        self.assertTrue(any("primary_quote_unavailable:025832" in item for item in result.observability.market_warnings))
+
+    def test_proxy_quote_prevents_hard_missing_data_when_primary_quote_missing(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            ledger_path, targets_path = _write_minimal_inputs(temp_dir)
+            with (
+                patch("fund_agent.datasource.EastmoneyClient.fetch_snapshots", return_value=_build_snapshots()),
+                patch("fund_agent.trade_execution.BroadMarketClient.fetch_snapshot", return_value=_build_market_snapshot()),
+                patch("fund_agent.trade_execution.EastmoneyBoardClient.build_snapshot", return_value=_build_board_snapshot()),
+                patch(
+                    "fund_agent.trade_execution.BroadMarketClient.fetch_index_quote_by_secid",
+                    side_effect=RuntimeError("primary quote source down"),
+                ),
+                patch(
+                    "fund_agent.trade_execution._collect_proxy_etf_quotes",
+                    return_value=(
+                        {
+                            "025832": IndexQuote(
+                                "560390",
+                                "电网设备ETF易方达",
+                                1.045,
+                                -3.15,
+                                211728368.0,
+                                14.52,
+                                4.63,
+                            )
+                        },
+                        [],
+                    ),
+                ),
+            ):
+                result = run_trade_execution(
+                    TradeExecutionConfig(
+                        ledger_path=str(ledger_path),
+                        targets_path=str(targets_path),
+                        now=datetime(2026, 5, 14, 14, 52, tzinfo=SH_TZ),
+                    )
+                )
+
+        self.assertIn("持仓基金主口径/场内代理矩阵", result.markdown)
+        self.assertIn("025832:跟踪指数 电网设备主题(931994)=缺失；代理 电网设备ETF易方达(560390)", result.markdown)
+        self.assertIn("涨跌 -3.15%", result.markdown)
+        self.assertNotEqual(result.observability.block_stage, "missing_key_data")
+        self.assertFalse(any("主仓主口径缺失:025832" in item for item in result.observability.key_data_missing))
+
+    def test_collect_proxy_etf_quotes_parses_subprocess_rows(self) -> None:
+        self._proxy_quote_patcher.stop()
+        self.addCleanup(self._proxy_quote_patcher.start)
+        completed = subprocess.CompletedProcess(
+            args=[],
+            returncode=0,
+            stdout=(
+                '[{"code":"560390","name":"电网设备ETF易方达","latest":"1.045",'
+                '"pct_change":"-3.15","amount":"211728368","turnover":"14.52","amplitude":"4.63"}]'
+            ).encode("utf-8"),
+            stderr=b"",
+        )
+        position = _build_position_report("025832", "天弘中证电网设备主题指数A")
+        with (
+            patch("fund_agent.trade_execution.Path.exists", return_value=True),
+            patch("fund_agent.trade_execution.subprocess.run", return_value=completed),
+        ):
+            from fund_agent.trade_execution import _collect_proxy_etf_quotes
+
+            quotes, warnings = _collect_proxy_etf_quotes([position])
+
+        self.assertEqual(warnings, [])
+        self.assertIn("025832", quotes)
+        self.assertEqual(quotes["025832"].symbol, "560390")
+        self.assertEqual(quotes["025832"].pct_change, -3.15)
+        self.assertEqual(quotes["025832"].amount_yuan, 211728368.0)
 
     def test_persist_trade_execution_result_writes_report_and_observability(self) -> None:
         report_exists = False
@@ -257,6 +438,43 @@ def _build_board_snapshot() -> dict[str, object]:
         "breadth": {"up": 10, "down": 85, "flat": 5, "count": 100},
         "errors": [],
     }
+
+
+def _build_tracking_index_quote() -> IndexQuote:
+    return IndexQuote(
+        symbol="931994",
+        name="电网设备主题",
+        latest=3487.94,
+        pct_change=-3.24,
+        amount_yuan=9.3687159082e10,
+        turnover_pct=None,
+        amplitude_pct=4.68,
+    )
+
+
+def _build_position_report(fund_code: str, fund_name: str) -> PositionReport:
+    return PositionReport(
+        fund_code=fund_code,
+        fund_name=fund_name,
+        platform="alipay",
+        fund_type="权益指数",
+        shares=100.0,
+        cost_amount=1000.0,
+        cost_nav=1.0,
+        current_nav=1.0,
+        current_value=1000.0,
+        pnl_amount=0.0,
+        pnl_pct=0.0,
+        weight=0.5,
+        latest_nav_date=datetime(2026, 5, 13).date(),
+        estimated_time=datetime(2026, 5, 14, 14, 50),
+        managers=(),
+        current_scale_billion=None,
+        target_weight=0.35,
+        period_returns={},
+        top_holdings=(),
+        note="",
+    )
 
 
 if __name__ == "__main__":

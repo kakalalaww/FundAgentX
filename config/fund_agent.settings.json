@@ -27,7 +27,7 @@
     "northbound_risk_off_yi": -50.0
   },
   "data_sources": {
-    "max_workers": 6,
+    "max_workers": 5,
     "detail_cache_ttl_seconds": 1800,
     "top_holdings_cache_ttl_seconds": 21600,
     "default_public_stack": [
@@ -58,9 +58,13 @@
     "per_host_retries": 2,
     "trust_env_proxy": false,
     "stock_hosts": [
+      "https://push2delay.eastmoney.com/api/qt/stock/get",
       "https://push2.eastmoney.com/api/qt/stock/get",
       "https://82.push2.eastmoney.com/api/qt/stock/get",
-      "https://33.push2.eastmoney.com/api/qt/stock/get"
+      "https://33.push2.eastmoney.com/api/qt/stock/get",
+      "https://16.push2.eastmoney.com/api/qt/stock/get",
+      "https://66.push2.eastmoney.com/api/qt/stock/get",
+      "https://68.push2.eastmoney.com/api/qt/stock/get"
     ],
     "breadth_hosts": [
       "https://82.push2.eastmoney.com/api/qt/clist/get",

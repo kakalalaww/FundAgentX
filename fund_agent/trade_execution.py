@@ -3,17 +3,20 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import date
 from datetime import datetime
+import json
 from pathlib import Path
+import subprocess
 from zoneinfo import ZoneInfo
 
 from .config import load_settings
 from .board_watch import EastmoneyBoardClient
 from .execution_rules import evaluate_execution_constraints
-from .market_snapshot import BroadMarketClient
+from .market_snapshot import BroadMarketClient, load_market_snapshot
 from .models import (
     BroadMarketSnapshot,
     ExecutionRunRecord,
     FundSnapshot,
+    IndexQuote,
     PendingOrder,
     PositionReport,
     RebalanceAction,
@@ -55,6 +58,7 @@ class TradeExecutionConfig:
     allow_sell: bool = False
     focus_funds: tuple[str, ...] = ()
     focus_boards: tuple[str, ...] = ()
+    market_snapshot_path: str | None = None
     simulate_time: str | None = None
     now: datetime | None = None
 
@@ -110,7 +114,11 @@ def run_trade_execution(config: TradeExecutionConfig) -> TradeExecutionResult:
         used_generated_targets = True
         target_source_path = "generated_from_current_holdings"
 
-    market_snapshot = BroadMarketClient(settings=settings).fetch_snapshot()
+    market_snapshot = (
+        load_market_snapshot(config.market_snapshot_path)
+        if config.market_snapshot_path
+        else BroadMarketClient(settings=settings).fetch_snapshot()
+    )
 
     from .datasource import EastmoneyClient
 
@@ -269,6 +277,9 @@ def _evaluate_context(
     market_is_weak = False
     structure_is_crowded = False
     dominant_theme_weak = False
+    primary_quotes, primary_quote_warnings = _collect_primary_quotes(expected_report.positions)
+    proxy_quotes, proxy_quote_warnings = _collect_proxy_etf_quotes(expected_report.positions)
+    tactical_focus = _select_tactical_focus_position(expected_report.positions, primary_quotes)
     block_stage = "precheck"
     candidate_actions = _extract_candidate_actions(plan)
     blocked_action_count = len(plan.actions) - len(candidate_actions) if plan is not None else 0
@@ -286,6 +297,14 @@ def _evaluate_context(
             key_data_missing.append("两市成交额或5日比较缺失")
         if market_snapshot.breadth is None:
             key_data_missing.append("全市场上涨/下跌家数缺失")
+        if tactical_focus is not None:
+            focus_entry = get_theme_registry_entry(tactical_focus.fund_code)
+            if focus_entry is not None and (focus_entry.primary_quote_secid or focus_entry.tracking_index_secid):
+                if tactical_focus.fund_code not in primary_quotes and tactical_focus.fund_code not in proxy_quotes:
+                    key_data_missing.append(
+                        f"主仓主口径缺失:{tactical_focus.fund_code} "
+                        f"{focus_entry.primary_quote_name or focus_entry.tracking_index_name or focus_entry.theme_name}"
+                    )
 
         market_flow = market_snapshot.market_flow
         market_is_weak = bool(
@@ -298,7 +317,13 @@ def _evaluate_context(
             or any(item.weight >= strategy_profile.crowded_single_fund_weight for item in expected_report.positions)
         )
 
-        dominant_theme_weak = _dominant_theme_is_weak(expected_report.positions, board_snapshots, market_snapshot)
+        dominant_theme_weak = _dominant_theme_is_weak(
+            expected_report.positions,
+            board_snapshots,
+            market_snapshot,
+            primary_quotes,
+            proxy_quotes,
+        )
 
         if key_data_missing:
             block_stage = "missing_key_data"
@@ -347,6 +372,8 @@ def _evaluate_context(
         expected_report=expected_report,
         market_snapshot=market_snapshot,
         board_snapshots=board_snapshots,
+        primary_quotes=primary_quotes,
+        proxy_quotes=proxy_quotes,
         pending_orders=pending_orders,
         key_data_missing=key_data_missing,
     )
@@ -355,6 +382,8 @@ def _evaluate_context(
         decision=decision,
         market_snapshot=market_snapshot,
         board_snapshots=board_snapshots,
+        expected_positions=expected_report.positions,
+        primary_quotes=primary_quotes,
     )
 
     if decision == "只做计划不执行":
@@ -369,11 +398,12 @@ def _evaluate_context(
             "fund_quotes": "eastmoney_fundgz/pingzhongdata/fundf10",
             "market_snapshot": "eastmoney_push2+tencent_fallback+tushare_optional",
             "board_watch": "eastmoney_board_watch+tushare_optional",
+            "primary_quotes": "eastmoney_push2delay/push2_stock_get+web_probe+proxy_etf_fallback",
         },
         key_data_missing=tuple(key_data_missing),
         downgrade_reasons=tuple(downgrade_reasons),
         state_warnings=tuple(state_warnings),
-        market_warnings=tuple(market_snapshot.warnings),
+        market_warnings=tuple(list(market_snapshot.warnings) + primary_quote_warnings + proxy_quote_warnings),
         board_warnings=tuple(board_warnings),
         candidate_action_count=len(plan.actions) if plan is not None else 0,
         actionable_action_count=len(candidate_actions),
@@ -391,6 +421,8 @@ def _evaluate_context(
             "breadth_up_count": market_snapshot.breadth.up_count if market_snapshot.breadth is not None else None,
             "breadth_down_count": market_snapshot.breadth.down_count if market_snapshot.breadth is not None else None,
             "market_flow_signal": market_snapshot.market_flow.signal if market_snapshot.market_flow is not None else None,
+            "primary_quote_count": len(primary_quotes),
+            "proxy_quote_count": len(proxy_quotes),
         },
     )
 
@@ -452,7 +484,7 @@ def _build_order_rows(
     action_candidates = _extract_candidate_actions(plan)
     if decision == "只做计划不执行" or not action_candidates:
         rows: list[dict[str, str]] = []
-        for item in expected_positions[: min(4, len(expected_positions))]:
+        for item in expected_positions:
             rows.append(
                 {
                     "fund": f"{item.fund_code} {item.fund_name}",
@@ -494,6 +526,8 @@ def _build_evidence_items(
     expected_report,
     market_snapshot: BroadMarketSnapshot,
     board_snapshots: dict[str, dict[str, object]],
+    primary_quotes: dict[str, IndexQuote],
+    proxy_quotes: dict[str, IndexQuote],
     pending_orders: list[PendingOrder],
     key_data_missing: list[str],
 ) -> list[dict[str, str]]:
@@ -564,9 +598,42 @@ def _build_evidence_items(
             }
         )
 
+    dominant = _select_tactical_focus_position(expected_report.positions, primary_quotes)
+    if dominant is not None:
+        primary_quote = primary_quotes.get(dominant.fund_code)
+        if primary_quote is None:
+            entry = get_theme_registry_entry(dominant.fund_code)
+            metric_name = (
+                f"主仓主口径 {entry.primary_quote_name or entry.tracking_index_name}"
+                if entry is not None and (entry.primary_quote_name or entry.tracking_index_name)
+                else f"主仓主口径 {dominant.fund_code} {dominant.fund_name}"
+            )
+            items.append(
+                {
+                    "metric": metric_name,
+                    "value": "数据缺失，此项无法判断",
+                    "conclusion": "基金主口径缺失，不能用板块或风格代理替代判断",
+                    "time": data_time,
+                }
+            )
+        else:
+            entry = get_theme_registry_entry(dominant.fund_code)
+            quote_kind = _primary_quote_kind_label(entry.primary_quote_kind if entry is not None else "")
+            items.append(
+                {
+                    "metric": f"主仓主口径/{quote_kind} {primary_quote.name}({primary_quote.symbol})",
+                    "value": f"涨跌 {_fmt_pct(primary_quote.pct_change)}，成交额 {_fmt_yi(primary_quote.amount_yuan)}",
+                    "conclusion": "主仓主口径走弱" if (primary_quote.pct_change or 0) < 0 else "主仓主口径走强",
+                    "time": data_time,
+                }
+            )
+
+    matrix = _build_primary_quote_matrix_evidence(expected_report.positions, primary_quotes, proxy_quotes)
+    if matrix is not None:
+        items.append(matrix)
+
     items.extend(_build_index_evidence(market_snapshot)[2:3])
 
-    dominant = expected_report.positions[0] if expected_report.positions else None
     if dominant is not None:
         board_info = board_snapshots.get(dominant.fund_code)
         if board_info is None:
@@ -618,7 +685,79 @@ def _build_evidence_items(
     if len(items) < 6:
         items.extend(_build_index_evidence(market_snapshot)[3:])
 
-    return items[:6]
+    return _select_core_evidence_items(items, limit=6)
+
+
+def _select_core_evidence_items(items: list[dict[str, str]], *, limit: int) -> list[dict[str, str]]:
+    required_patterns = (
+        "两市成交额",
+        "全市场上涨/下跌家数",
+        "大盘主力资金",
+        "主仓主口径",
+        "持仓基金主口径/场内代理矩阵",
+        "关键字段完整性",
+    )
+    selected: list[dict[str, str]] = []
+    for pattern in required_patterns:
+        for item in items:
+            if pattern in item["metric"] and item not in selected:
+                selected.append(item)
+                break
+    for item in items:
+        if len(selected) >= limit:
+            break
+        if item not in selected:
+            selected.append(item)
+    return selected[:limit]
+
+
+def _build_primary_quote_matrix_evidence(
+    positions: list[PositionReport],
+    primary_quotes: dict[str, IndexQuote],
+    proxy_quotes: dict[str, IndexQuote],
+) -> dict[str, str] | None:
+    rows: list[str] = []
+    primary_missing = 0
+    for position in positions:
+        entry = get_theme_registry_entry(position.fund_code)
+        if entry is None or not (entry.primary_quote_code or entry.tracking_index_code or entry.proxy_etf_code):
+            continue
+        quote = primary_quotes.get(position.fund_code)
+        proxy_quote = proxy_quotes.get(position.fund_code)
+        signal_name = entry.primary_quote_name or entry.tracking_index_name or entry.proxy_etf_name or entry.theme_name
+        signal_code = entry.primary_quote_code or entry.tracking_index_code or entry.proxy_etf_code or "--"
+        signal_kind = _primary_quote_kind_label(entry.primary_quote_kind)
+        primary_part = f"{signal_kind} {signal_name}({signal_code})=缺失"
+        if quote is not None:
+            primary_part = (
+                f"{signal_kind} {quote.name}({quote.symbol}) "
+                f"涨跌 {_fmt_pct(quote.pct_change)} 成交额 {_fmt_yi(quote.amount_yuan)}"
+            )
+        else:
+            primary_missing += 1
+
+        proxy_part = ""
+        proxy_code = _normalize_market_code(entry.proxy_etf_code)
+        if proxy_code:
+            if quote is not None and _normalize_market_code(quote.symbol) == proxy_code:
+                proxy_part = "；代理=同主口径"
+            elif proxy_quote is not None:
+                proxy_part = (
+                    f"；代理 {proxy_quote.name}({proxy_quote.symbol}) "
+                    f"涨跌 {_fmt_pct(proxy_quote.pct_change)} 成交额 {_fmt_yi(proxy_quote.amount_yuan)}"
+                )
+            else:
+                proxy_part = f"；代理 {entry.proxy_etf_name or proxy_code}({proxy_code})=缺失"
+
+        rows.append(f"{position.fund_code}:{primary_part}{proxy_part}")
+    if not rows:
+        return None
+    return {
+        "metric": "持仓基金主口径/场内代理矩阵",
+        "value": "；".join(rows[:6]),
+        "conclusion": "主口径矩阵存在缺口" if primary_missing else "持仓主口径数据已逐只纳入判断",
+        "time": _fmt_dt(datetime.now(SH_TZ)),
+    }
 
 
 def _build_invalidation_items(
@@ -627,17 +766,25 @@ def _build_invalidation_items(
     decision: str,
     market_snapshot: BroadMarketSnapshot,
     board_snapshots: dict[str, dict[str, object]],
+    expected_positions: list[PositionReport],
+    primary_quotes: dict[str, IndexQuote],
 ) -> list[str]:
     data_time = _fmt_dt(now)
     items = [
         f"若当前时间到达 15:00 Asia/Shanghai 仍未完成当日有效申购判断，立即转为只做计划不执行。数据时间：{data_time}",
-        f"若全市场上涨/下跌家数、两市成交额或主仓主题板块三者中任一关键字段失真或不可得，立即暂停今天全部操作。数据时间：{data_time}",
+        f"若全市场上涨/下跌家数、两市成交额或主仓主口径三者中任一关键字段失真或不可得，立即暂停今天全部操作。数据时间：{data_time}",
     ]
     if market_snapshot.market_flow is not None:
         items.append(
             f"若市场主力资金信号继续维持 {market_snapshot.market_flow.signal} 或进一步转弱，不执行新增风险动作。数据时间：{_signal_time(market_snapshot.market_flow, fallback=data_time)}"
         )
-    if board_snapshots:
+    dominant = _select_tactical_focus_position(expected_positions, primary_quotes)
+    primary_quote = primary_quotes.get(dominant.fund_code) if dominant is not None else None
+    if primary_quote is not None:
+        items.append(
+            f"若 {primary_quote.name}({primary_quote.symbol}) 尾盘维持下跌或进一步走弱，不执行新增风险动作。数据时间：{data_time}"
+        )
+    elif board_snapshots:
         first_board = next(iter(board_snapshots.values()))
         board_name = str(first_board.get("board_name") or first_board.get("board_code") or "主仓板块")
         items.append(f"若 {board_name} 板块尾盘再次走弱且基金估值不同步修复，暂停今天全部操作。数据时间：{data_time}")
@@ -689,6 +836,165 @@ def _collect_board_snapshots(
         except Exception:
             continue
     return snapshots
+
+
+def _collect_primary_quotes(reports: list[PositionReport]) -> tuple[dict[str, IndexQuote], list[str]]:
+    client = BroadMarketClient()
+    quotes: dict[str, IndexQuote] = {}
+    warnings: list[str] = []
+    for report in reports:
+        entry = get_theme_registry_entry(report.fund_code)
+        secid = None
+        code = None
+        name = None
+        if entry is not None:
+            secid = entry.primary_quote_secid or entry.tracking_index_secid
+            code = entry.primary_quote_code or entry.tracking_index_code
+            name = entry.primary_quote_name or entry.tracking_index_name or entry.theme_name
+        if entry is None or not secid:
+            continue
+        try:
+            quotes[report.fund_code] = client.fetch_index_quote_by_secid(
+                name or entry.theme_name,
+                secid,
+                code or secid,
+            )
+        except Exception as exc:
+            web_status = _probe_primary_quote_web_page(secid)
+            warnings.append(
+                f"primary_quote_unavailable:{report.fund_code}:"
+                f"{name or entry.theme_name}:{_compact_error(exc)};{web_status}"
+            )
+            continue
+    return quotes, warnings
+
+
+def _collect_proxy_etf_quotes(reports: list[PositionReport]) -> tuple[dict[str, IndexQuote], list[str]]:
+    codes_by_fund: dict[str, str] = {}
+    for report in reports:
+        entry = get_theme_registry_entry(report.fund_code)
+        if entry is None:
+            continue
+        code = _normalize_market_code(entry.proxy_etf_code) or entry.primary_quote_code
+        if code:
+            codes_by_fund[report.fund_code] = code
+    if not codes_by_fund:
+        return {}, []
+
+    ak_python = Path.cwd() / ".venv-akshare" / "Scripts" / "python.exe"
+    if not ak_python.exists():
+        return {}, ["proxy_etf_quotes_unavailable: .venv-akshare missing"]
+
+    script = r'''
+import contextlib
+import io
+import json
+import sys
+
+import akshare as ak
+
+codes = set(sys.argv[1:])
+with contextlib.redirect_stderr(io.StringIO()):
+    df = ak.fund_etf_spot_em()
+rows = []
+for _, row in df.iterrows():
+    code = str(row.get("代码", "")).strip()
+    if code in codes:
+        rows.append({
+            "code": code,
+            "name": str(row.get("名称", "")).strip(),
+            "latest": row.get("最新价"),
+            "pct_change": row.get("涨跌幅"),
+            "amount": row.get("成交额"),
+            "turnover": row.get("换手率"),
+            "amplitude": row.get("振幅"),
+            "updated_at": str(row.get("更新时间", "")),
+        })
+print(json.dumps(rows, ensure_ascii=False))
+'''
+    try:
+        completed = subprocess.run(
+            [str(ak_python), "-c", script, *sorted(set(codes_by_fund.values()))],
+            cwd=str(Path.cwd()),
+            capture_output=True,
+            timeout=90,
+            check=True,
+        )
+        stdout_text = _decode_subprocess_output(completed.stdout)
+        rows = json.loads(stdout_text.strip() or "[]")
+    except Exception as exc:
+        return {}, [f"proxy_etf_quotes_unavailable: {_compact_error(exc)}"]
+
+    row_by_code = {str(row.get("code", "")): row for row in rows}
+    quotes: dict[str, IndexQuote] = {}
+    missing: list[str] = []
+    for fund_code, code in codes_by_fund.items():
+        row = row_by_code.get(code)
+        if row is None:
+            missing.append(f"{fund_code}:{code}")
+            continue
+        quotes[fund_code] = IndexQuote(
+            symbol=code,
+            name=str(row.get("name") or code),
+            latest=_to_float(row.get("latest")),
+            pct_change=_to_float(row.get("pct_change")),
+            amount_yuan=_to_float(row.get("amount")),
+            turnover_pct=_to_float(row.get("turnover")),
+            amplitude_pct=_to_float(row.get("amplitude")),
+        )
+    warnings = [f"proxy_etf_quote_missing:{','.join(missing)}"] if missing else []
+    return quotes, warnings
+
+
+def _normalize_market_code(value: str | None) -> str | None:
+    if not value:
+        return None
+    digits = "".join(ch for ch in value if ch.isdigit())
+    return digits or None
+
+
+def _decode_subprocess_output(value: bytes | str) -> str:
+    if isinstance(value, str):
+        return value
+    for encoding in ("utf-8", "gbk", "cp936"):
+        try:
+            return value.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return value.decode("utf-8", errors="ignore")
+
+
+def _to_float(value: object) -> float | None:
+    if value in (None, ""):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _probe_primary_quote_web_page(secid: str | None) -> str:
+    if not secid:
+        return "web_probe=not_configured"
+    url = f"https://hf-wap.eastmoney.com/quote/stock/{secid.lower()}.html"
+    try:
+        import requests
+
+        response = requests.get(
+            url,
+            timeout=8,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+                )
+            },
+        )
+        if response.ok:
+            return f"web_probe=reachable:{url}"
+        return f"web_probe=http_{response.status_code}:{url}"
+    except Exception as exc:
+        return f"web_probe=failed:{_compact_error(exc, limit=80)}:{url}"
 
 
 def _infer_focus_funds(positions, reports: list[PositionReport]) -> tuple[str, ...]:
@@ -793,14 +1099,43 @@ def _extract_candidate_actions(plan: RebalancePlan | None) -> list[RebalanceActi
     ]
 
 
+def _select_tactical_focus_position(
+    reports: list[PositionReport],
+    primary_quotes: dict[str, IndexQuote] | None = None,
+) -> PositionReport | None:
+    if not reports:
+        return None
+    ranked: list[tuple[int, int, PositionReport]] = []
+    for index, report in enumerate(reports):
+        entry = get_theme_registry_entry(report.fund_code)
+        has_primary_quote = report.fund_code in (primary_quotes or {})
+        has_primary_mapping = entry is not None and (entry.primary_quote_secid or entry.tracking_index_secid)
+        if has_primary_quote or has_primary_mapping:
+            priority = entry.tactical_priority if entry is not None else 50
+            ranked.append((priority, index, report))
+    if ranked:
+        return sorted(ranked, key=lambda item: (item[0], item[1]))[0][2]
+    return reports[0]
+
+
 def _dominant_theme_is_weak(
     reports: list[PositionReport],
     board_snapshots: dict[str, dict[str, object]],
     market_snapshot: BroadMarketSnapshot,
+    primary_quotes: dict[str, IndexQuote] | None = None,
+    proxy_quotes: dict[str, IndexQuote] | None = None,
 ) -> bool:
     if not reports:
         return False
-    dominant = reports[0]
+    dominant = _select_tactical_focus_position(reports, primary_quotes)
+    if dominant is None:
+        return False
+    primary_quote = (primary_quotes or {}).get(dominant.fund_code)
+    if primary_quote is not None and primary_quote.pct_change is not None:
+        return primary_quote.pct_change < 0
+    proxy_quote = (proxy_quotes or {}).get(dominant.fund_code)
+    if proxy_quote is not None and proxy_quote.pct_change is not None:
+        return proxy_quote.pct_change < 0
     board_info = board_snapshots.get(dominant.fund_code)
     if board_info is not None:
         spot = board_info.get("spot") or {}
@@ -879,6 +1214,32 @@ def _fmt_pct(value: object) -> str:
         return f"{float(value):.2f}%"
     except (TypeError, ValueError):
         return "数据缺失，此项无法判断"
+
+
+def _fmt_yi(value: object) -> str:
+    if value in (None, ""):
+        return "数据缺失，此项无法判断"
+    try:
+        return f"{float(value) / 1e8:.2f}亿"
+    except (TypeError, ValueError):
+        return "数据缺失，此项无法判断"
+
+
+def _primary_quote_kind_label(value: str) -> str:
+    mapping = {
+        "tracking_index": "跟踪指数",
+        "target_etf": "目标ETF",
+        "proxy_etf": "代理ETF",
+        "fund_estimate": "基金估值",
+    }
+    return mapping.get(value or "", "主标的")
+
+
+def _compact_error(exc: Exception, limit: int = 180) -> str:
+    text = " ".join(str(exc).split())
+    if len(text) <= limit:
+        return text
+    return text[: limit - 3] + "..."
 
 
 def _normalize_codes(values: tuple[str, ...]) -> tuple[str, ...]:

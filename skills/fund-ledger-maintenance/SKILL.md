@@ -42,6 +42,9 @@ Use this local skill whenever holdings come from screenshots, exports, or manual
    - `fund-rebalance-planner`
    - `fund-daily-briefing`
 8. If the user provides same-day OTC fund order amounts before confirmation:
+   - first determine whether the order was submitted before or after the 15:00 Asia/Shanghai OTC cutoff
+   - if the submission time is unknown, record the order as pending with `cutoff_time_unknown` in the note and do not describe it as a same-day tail-close execution
+   - if submitted after 15:00, treat it as a next-trading-day effective order path, not as today's tail-close order
    - keep the confirmed ledger unchanged
    - record the new orders in a separate pending-orders file
    - when useful, create a clearly labeled post-confirm estimated ledger using the latest available estimated NAV as a temporary share proxy

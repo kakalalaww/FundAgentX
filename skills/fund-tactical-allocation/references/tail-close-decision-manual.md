@@ -23,6 +23,7 @@ Approximate the likely end-of-day NAV or close-equivalent outcome before it is f
 
 ### Inputs
 
+- benchmark index quote for passive index/thematic funds
 - top holdings and their real-time move
 - relevant sector or industry ETF
 - board breadth and board amount
@@ -98,5 +99,9 @@ Record:
 - No trade is a first-class outcome.
 - Do not confuse a red day with a buy signal.
 - Do not confuse a green board with confirmation if core weighted names are weak.
+- For passive index/thematic funds, the benchmark index is the primary price signal. Sector/theme boards are secondary evidence only.
+- For `025832 天弘中证电网设备主题指数A`, check `931994 电网设备主题（中证电网设备主题指数）` before `BK0457 电网设备`.
+- If the primary index route fails but a validated ETF proxy is available, label the primary quote as missing and use the ETF proxy as lower-grade evidence. Do not let a tool failure become a fact failure.
+- Tail-close output must cover every current holding in the order table and must include a per-fund primary/proxy quote matrix.
 - For active funds, intraday precision is lower than it looks.
 - Use fixed `BK` board codes once validated in this workspace.
